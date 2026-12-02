@@ -440,7 +440,7 @@ export function makeDescriptorSetLayoutData (
                 parameterType: ParameterType.TABLE,
                 descriptorType: DescriptorTypeOrder.STORAGE_BUFFER,
                 visibility: buffer.stageFlags,
-                accessType: MemoryAccessBit.READ_ONLY,
+                accessType: buffer.memoryAccess || MemoryAccessBit.READ_ONLY,
                 viewDimension: ViewDimension.BUFFER,
                 sampleType: SampleType.FLOAT,
                 format: Format.UNKNOWN,
@@ -462,7 +462,7 @@ export function makeDescriptorSetLayoutData (
                 parameterType: ParameterType.TABLE,
                 descriptorType: DescriptorTypeOrder.STORAGE_IMAGE,
                 visibility: image.stageFlags,
-                accessType: MemoryAccessBit.READ_ONLY,
+                accessType: image.memoryAccess || MemoryAccessBit.READ_ONLY,
                 viewDimension: getViewDimension(image.type),
                 sampleType: SampleType.FLOAT,
                 format: Format.UNKNOWN, // TODO(zhouzhenglong): Add storage image format

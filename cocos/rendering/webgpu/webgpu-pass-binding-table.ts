@@ -22,14 +22,16 @@
  THE SOFTWARE.
 */
 
-import { Type, ViewDimension } from '../../gfx';
-import type { Uniform } from '../../gfx';
+import { SampleType, Type, ViewDimension } from '../../gfx';
+import type { Format, Uniform } from '../../gfx';
 import { UBOSkinning } from '../define';
 import { DescriptorTypeOrder } from '../custom/layout-graph';
 import type { LayoutGraphData } from '../custom/layout-graph';
 import { DEFAULT_UNIFORM_COUNTS } from '../custom/layout-graph-utils';
 import type { ComputeView, RenderData } from '../custom/render-graph';
 import type { UpdateFrequency } from '../custom/types';
+import type { WebGPUTextureViewOptions } from './webgpu-resource-table';
+import { gfxFormatToGPUTextureFormat, gfxSampleTypeToGPU, gfxViewDimensionToGPU } from './webgpu-format-utils';
 
 export const DEFAULT_PASS_BINDING_IDLE_FRAMES = 20;
 export const DEFAULT_SAMPLER_BINDING_OFFSET = 16;
@@ -37,19 +39,38 @@ const DEFAULT_RING_CHUNK_BYTES = 65536;
 const EMPTY_DYNAMIC_OFFSETS = new Uint32Array(0);
 const UNIFORM_BUFFER_USAGE = 0x0040 | 0x0008;
 
+export interface WebGPUBufferSlice {
+    readonly buffer: GPUBuffer;
+    readonly offset: number;
+    readonly size: number;
+}
+
+export interface WebGPUSamplerBindingOptions {
+    readonly comparison?: boolean;
+    readonly nonFiltering?: boolean;
+}
+
+export interface WebGPUDefaultTextureOptions {
+    readonly dimension: GPUTextureViewDimension;
+    readonly sampleType?: GPUTextureSampleType;
+    readonly multisampled?: boolean;
+    readonly storageFormat?: GPUTextureFormat;
+}
+
 export interface IWebGPUBindingHost {
     readonly device: GPUDevice;
     uidOf (obj: object): number;
-    getBindGroupLayout (layoutID: number, frequency: UpdateFrequency): GPUBindGroupLayout | null;
-    getTextureViewByName (name: string): GPUTextureView | null;
-    getBufferByName (name: string): GPUBuffer | null;
-    getSamplerByName (name: string): GPUSampler | null;
+    getBindGroupLayout (layoutID: number, frequency: UpdateFrequency, overrides?: ReadonlyMap<number, GPUTextureFormat>): GPUBindGroupLayout | null;
+    resolveStorageImageFormat? (format: Format, binding: number, descriptorID: number, overrides?: ReadonlyMap<number, GPUTextureFormat>): GPUTextureFormat;
+    getTextureViewByName (name: string, options?: WebGPUTextureViewOptions): GPUTextureView | null;
+    getBufferByName (name: string): WebGPUBufferSlice | null;
+    getSamplerByName (name: string, options?: WebGPUSamplerBindingOptions): GPUSampler | null;
     getExternalTextureByName? (name: string): GPUExternalTexture | null;
-    unwrapTextureView (tex: object): GPUTextureView | null;
-    unwrapBuffer (buf: object): GPUBuffer | null;
-    unwrapSampler (sampler: object, tex?: object | null): GPUSampler | null;
-    getDefaultTextureView (dimension: GPUTextureViewDimension): GPUTextureView;
-    getDefaultSampler (): GPUSampler;
+    unwrapTextureView (tex: object, options?: WebGPUTextureViewOptions): GPUTextureView | null;
+    unwrapBufferSlice (buf: object): WebGPUBufferSlice | null;
+    unwrapSampler (sampler: object, options?: WebGPUSamplerBindingOptions): GPUSampler | null;
+    getDefaultTextureView (options: WebGPUDefaultTextureOptions): GPUTextureView;
+    getDefaultSampler (options?: WebGPUSamplerBindingOptions): GPUSampler;
     getDefaultStorageBuffer (): GPUBuffer;
 }
 
@@ -99,6 +120,9 @@ interface ResourceBindingDesc {
     readonly isDynamic: boolean;
     readonly samplerBinding: number;
     readonly viewDimension: GPUTextureViewDimension;
+    readonly viewOptions: WebGPUTextureViewOptions;
+    readonly samplerOptions: WebGPUSamplerBindingOptions;
+    readonly defaultTexOptions: WebGPUDefaultTextureOptions;
     index: number;
 }
 
@@ -184,18 +208,6 @@ function signatureEquals (a: Int32Array, b: Int32Array, len: number): boolean {
         if (a[i] !== b[i]) return false;
     }
     return true;
-}
-
-function toWGPUViewDimension (dim: ViewDimension): GPUTextureViewDimension {
-    switch (dim) {
-    case ViewDimension.TEX1D: return '1d';
-    case ViewDimension.TEX2D_ARRAY:
-    case ViewDimension.TEX2DMS_ARRAY: return '2d-array';
-    case ViewDimension.TEXCUBE: return 'cube';
-    case ViewDimension.TEXCUBE_ARRAY: return 'cube-array';
-    case ViewDimension.TEX3D: return '3d';
-    default: return '2d';
-    }
 }
 
 interface UboMemberLayout {
@@ -437,7 +449,9 @@ class WebGPUUniformRing {
 
 export class WebGPUPassBindingTable {
     private _serial = 0;
+    private _nextSchemaId = 1;
     private readonly _schemas = new Map<number, PassLayoutSchema | null>();
+    private readonly _overrideSchemas = new Map<string, PassLayoutSchema | null>();
     private readonly _staticSlots = new Map<number, Map<string, StaticUniformSlot>>();
     private readonly _dirtyStaticBlocks: StaticUniformBlock[] = [];
     private readonly _ring: WebGPUUniformRing;
@@ -451,10 +465,9 @@ export class WebGPUPassBindingTable {
     private readonly _entriesScratch: GPUBindGroupEntry[] = [];
     private readonly _boundUIDsScratch: number[] = [];
     private readonly _explicitSamplers = new Set<number>();
-    private readonly _resolvedUboBufs: (GPUBuffer | null)[] = [];
-    private readonly _resolvedRawTexs: (object | null)[] = [];
+    private readonly _resolvedUboBufs: (WebGPUBufferSlice | null)[] = [];
     private readonly _resolvedTexViews: (GPUTextureView | null)[] = [];
-    private readonly _resolvedBufs: (GPUBuffer | null)[] = [];
+    private readonly _resolvedBufs: (WebGPUBufferSlice | null)[] = [];
     private readonly _resolvedSamplers: (GPUSampler | null)[] = [];
     private readonly _resolvedExtTexs: (GPUExternalTexture | null)[] = [];
     private readonly _scalarScratchBuf = new ArrayBuffer(4);
@@ -489,8 +502,9 @@ export class WebGPUPassBindingTable {
         dataChain: readonly (RenderData | null | undefined)[],
         computeViews?: ReadonlyMap<string, readonly ComputeView[]> | null,
         passDataCount = Math.min(dataChain.length, 2),
+        storageFormatOverrides?: ReadonlyMap<number, GPUTextureFormat>,
     ): WebGPUPassBindResult | null {
-        const schema = this._getOrCompileSchema(layoutID, frequency);
+        const schema = this._getOrCompileSchema(layoutID, frequency, storageFormatOverrides);
         if (!schema) return null;
         if (this._sig.length < schema.slotSigLen) this._sig = new Int32Array(schema.slotSigLen);
         const dynUboCount = schema.dynamicUboCount;
@@ -526,7 +540,6 @@ export class WebGPUPassBindingTable {
         this._bindResult.dynamicOffsetCount = dynTotalCount;
 
         this._resolvedUboBufs.fill(null);
-        this._resolvedRawTexs.fill(null);
         this._resolvedTexViews.fill(null);
         this._resolvedBufs.fill(null);
         this._resolvedSamplers.fill(null);
@@ -570,11 +583,12 @@ export class WebGPUPassBindingTable {
         this._ring.release();
         this._cache.clear();
         this._schemas.clear();
+        this._overrideSchemas.clear();
+        this._nextSchemaId = 1;
         this._entriesScratch.length = 0;
         this._boundUIDsScratch.length = 0;
         this._explicitSamplers.clear();
         this._resolvedUboBufs.length = 0;
-        this._resolvedRawTexs.length = 0;
         this._resolvedTexViews.length = 0;
         this._resolvedBufs.length = 0;
         this._resolvedSamplers.length = 0;
@@ -586,17 +600,29 @@ export class WebGPUPassBindingTable {
         this._dynamicOffsetCursor = 0;
     }
 
-    private _getOrCompileSchema (layoutID: number, frequency: UpdateFrequency): PassLayoutSchema | null {
-        const schemaKey = (layoutID << 2) | frequency;
-        const cached = this._schemas.get(schemaKey);
-        if (cached !== undefined) return cached;
+    private _getOrCompileSchema (
+        layoutID: number, frequency: UpdateFrequency, overrides?: ReadonlyMap<number, GPUTextureFormat>,
+    ): PassLayoutSchema | null {
+        if (layoutID === 0xFFFFFFFF) return null;
+        const hasOverrides = !!overrides && overrides.size > 0;
+        const fastKey = (layoutID << 2) | frequency;
+        let overrideKey = '';
+        if (!hasOverrides) {
+            const cached = this._schemas.get(fastKey);
+            if (cached !== undefined) return cached;
+        } else {
+            overrideKey = `${fastKey}:${[...overrides].sort((a, b) => a[0] - b[0]).join('|')}`;
+            const cached = this._overrideSchemas.get(overrideKey);
+            if (cached !== undefined) return cached;
+        }
 
         const setData = this._layoutGraph.getLayout(layoutID).getSet(frequency);
         if (!setData) {
-            this._schemas.set(schemaKey, null);
+            if (hasOverrides) this._overrideSchemas.set(overrideKey, null);
+            else this._schemas.set(fastKey, null);
             return null;
         }
-        const bgl = this._host.getBindGroupLayout(layoutID, frequency);
+        const bgl = this._host.getBindGroupLayout(layoutID, frequency, overrides);
         if (!bgl) return null;
 
         const { descriptorBlocks, bindingMap, uniformBlocks } = setData.descriptorSetLayoutData;
@@ -622,13 +648,29 @@ export class WebGPUPassBindingTable {
                     uboBlocks.push({ descriptorID, binding, byteSize, floatCount: byteSize >>> 2, isDynamic, slotIndex: 0 });
                 } else {
                     const kind = getResourceBindingKind(block.type);
+                    const viewDimension = gfxViewDimensionToGPU(block.viewDimension);
+                    const multisampled = block.viewDimension === ViewDimension.TEX2DMS
+                        || block.viewDimension === ViewDimension.TEX2DMS_ARRAY;
+                    const sampleType = gfxSampleTypeToGPU(block.sampleType ?? SampleType.FLOAT, multisampled);
+                    const storageFormat = kind === WebGPUBindingKind.STORAGE_TEXTURE
+                        ? this._host.resolveStorageImageFormat?.(block.format, binding, descriptorID, overrides)
+                            ?? gfxFormatToGPUTextureFormat(block.format) ?? overrides?.get(binding) ?? 'rgba8unorm'
+                        : undefined;
+                    const nonFiltering = sampleType === 'unfilterable-float' || sampleType === 'sint' || sampleType === 'uint';
+                    const comparison = sampleType === 'depth';
                     resources.push({
                         descriptorID,
                         binding,
                         kind,
                         isDynamic: block.type === DescriptorTypeOrder.DYNAMIC_STORAGE_BUFFER,
                         samplerBinding: kind === WebGPUBindingKind.SAMPLER_TEXTURE ? binding + this._samplerBindingOffset : 0,
-                        viewDimension: toWGPUViewDimension(block.viewDimension),
+                        viewDimension,
+                        viewOptions: {
+                            role: kind === WebGPUBindingKind.STORAGE_TEXTURE ? 'storage' : 'sampled',
+                            dimension: viewDimension,
+                        },
+                        samplerOptions: { comparison, nonFiltering },
+                        defaultTexOptions: { dimension: viewDimension, sampleType, multisampled, storageFormat },
                         index: 0,
                     });
                 }
@@ -670,17 +712,23 @@ export class WebGPUPassBindingTable {
 
         resources.sort((a, b): number => a.binding - b.binding);
         const resourceByID = new Map<number, ResourceBindingDesc>();
-        let slotSigLen = 2 + uboBlocks.length;
+        let slotSigLen = 2 + uboBlocks.length * 3;
         for (let i = 0; i < resources.length; ++i) {
             const resource = resources[i];
             resource.index = i;
             resourceByID.set(resource.descriptorID, resource);
             if (resource.isDynamic) dynamicEntries.push({ binding: resource.binding, uboSlotIndex: -1, blockIndex: -1 });
-            slotSigLen += resource.kind === WebGPUBindingKind.SAMPLER_TEXTURE ? 2 : 1;
+            if (resource.kind === WebGPUBindingKind.STORAGE_BUFFER) {
+                slotSigLen += 3;
+            } else if (resource.kind === WebGPUBindingKind.SAMPLER_TEXTURE) {
+                slotSigLen += 2;
+            } else {
+                slotSigLen += 1;
+            }
         }
         dynamicEntries.sort((a, b): number => a.binding - b.binding);
         const schema: PassLayoutSchema = {
-            schemaKey,
+            schemaKey: this._nextSchemaId++,
             bgl,
             bglUID: this._host.uidOf(bgl),
             uboBlocks,
@@ -693,7 +741,8 @@ export class WebGPUPassBindingTable {
             resourceByID,
             slotSigLen,
         };
-        this._schemas.set(schemaKey, schema);
+        if (hasOverrides) this._overrideSchemas.set(overrideKey, schema);
+        else this._schemas.set(fastKey, schema);
         return schema;
     }
 
@@ -809,12 +858,10 @@ export class WebGPUPassBindingTable {
         this._resolvedUboBufs.fill(null);
 
         const resCount = schema.resources.length;
-        this._resolvedRawTexs.length = resCount;
         this._resolvedTexViews.length = resCount;
         this._resolvedBufs.length = resCount;
         this._resolvedSamplers.length = resCount;
         this._resolvedExtTexs.length = resCount;
-        this._resolvedRawTexs.fill(null);
         this._resolvedTexViews.fill(null);
         this._resolvedBufs.fill(null);
         this._resolvedSamplers.fill(null);
@@ -832,7 +879,7 @@ export class WebGPUPassBindingTable {
                     const id = this._layoutGraph.attributeIndex.get(view.name);
                     if (id === undefined) continue;
                     const resource = schema.resourceByID.get(id);
-                    if (resource) this._resolveNamedResource(name, resource);
+                    if (resource) this._resolveNamedResource(name, resource, view.plane);
                 }
             }
         }
@@ -847,29 +894,28 @@ export class WebGPUPassBindingTable {
             const resource = schema.resourceByID.get(id);
             if (resource && (resource.kind === WebGPUBindingKind.TEXTURE || resource.kind === WebGPUBindingKind.SAMPLER_TEXTURE
                 || resource.kind === WebGPUBindingKind.STORAGE_TEXTURE)) {
-                this._resolvedRawTexs[resource.index] = texture;
                 this._resolvedExtTexs[resource.index] = null;
-                const view = this._host.unwrapTextureView(texture);
+                const view = this._host.unwrapTextureView(texture, resource.viewOptions);
                 if (view) this._resolvedTexViews[resource.index] = view;
             }
         }
         for (const [id, buffer] of data.buffers) {
             const uboBlockIndex = schema.uboByID.get(id);
             if (uboBlockIndex !== undefined) {
-                const gpuBuffer = this._host.unwrapBuffer(buffer);
-                if (gpuBuffer) this._resolvedUboBufs[uboBlockIndex] = gpuBuffer;
+                const slice = this._host.unwrapBufferSlice(buffer);
+                if (slice) this._resolvedUboBufs[uboBlockIndex] = slice;
                 continue;
             }
             const resource = schema.resourceByID.get(id);
             if (resource?.kind === WebGPUBindingKind.STORAGE_BUFFER) {
-                const gpuBuffer = this._host.unwrapBuffer(buffer);
-                if (gpuBuffer) this._resolvedBufs[resource.index] = gpuBuffer;
+                const slice = this._host.unwrapBufferSlice(buffer);
+                if (slice) this._resolvedBufs[resource.index] = slice;
             }
         }
         for (const [id, sampler] of data.samplers) {
             const resource = schema.resourceByID.get(id);
             if (resource?.kind !== WebGPUBindingKind.SAMPLER && resource?.kind !== WebGPUBindingKind.SAMPLER_TEXTURE) continue;
-            const gpuSampler = this._host.unwrapSampler(sampler, data.textures.get(id) ?? this._resolvedRawTexs[resource.index]);
+            const gpuSampler = this._host.unwrapSampler(sampler, resource.samplerOptions);
             if (gpuSampler) {
                 this._resolvedSamplers[resource.index] = gpuSampler;
                 this._explicitSamplers.add(id);
@@ -877,21 +923,23 @@ export class WebGPUPassBindingTable {
         }
     }
 
-    private _resolveNamedResource (name: string, resource: ResourceBindingDesc): void {
+    private _resolveNamedResource (name: string, resource: ResourceBindingDesc, plane = 0): void {
         const { index, kind, descriptorID } = resource;
         if (kind === WebGPUBindingKind.STORAGE_BUFFER) {
-            const gpuBuffer = this._host.getBufferByName(name);
-            if (gpuBuffer) this._resolvedBufs[index] = gpuBuffer;
+            const slice = this._host.getBufferByName(name);
+            if (slice) this._resolvedBufs[index] = slice;
             return;
         }
         if (kind !== WebGPUBindingKind.SAMPLER) {
-            this._resolvedRawTexs[index] = null;
             const external = kind === WebGPUBindingKind.STORAGE_TEXTURE ? null : this._host.getExternalTextureByName?.(name);
             if (external) {
                 this._resolvedExtTexs[index] = external;
                 this._resolvedTexViews[index] = null;
             } else {
-                const view = this._host.getTextureViewByName(name);
+                const viewOpts: WebGPUTextureViewOptions = plane > 0
+                    ? { role: resource.viewOptions.role, dimension: resource.viewOptions.dimension, plane }
+                    : resource.viewOptions;
+                const view = this._host.getTextureViewByName(name, viewOpts);
                 if (view) {
                     this._resolvedTexViews[index] = view;
                     this._resolvedExtTexs[index] = null;
@@ -899,7 +947,7 @@ export class WebGPUPassBindingTable {
             }
         }
         if ((kind === WebGPUBindingKind.SAMPLER || kind === WebGPUBindingKind.SAMPLER_TEXTURE) && !this._explicitSamplers.has(descriptorID)) {
-            const sampler = this._host.getSamplerByName(name);
+            const sampler = this._host.getSamplerByName(name, resource.samplerOptions);
             if (sampler) this._resolvedSamplers[index] = sampler;
         }
     }
@@ -913,23 +961,34 @@ export class WebGPUPassBindingTable {
 
         let n = 2;
         const uboBlocks = schema.uboBlocks;
+        const maxUboSize = this._host.device.limits?.maxUniformBufferBindingSize ?? 65536;
         for (let blockIndex = 0; blockIndex < uboBlocks.length; ++blockIndex) {
-            const extBuf = this._resolvedUboBufs[blockIndex];
+            const extSlice = this._resolvedUboBufs[blockIndex];
             const block = uboBlocks[blockIndex];
-            const uid = extBuf
-                ? this._host.uidOf(extBuf)
+            const uid = extSlice
+                ? this._host.uidOf(extSlice.buffer)
                 : (block.isDynamic ? ringChunk!.bufferUID : staticSlot!.blocks[block.slotIndex].bufferUID);
+            const offset = extSlice ? extSlice.offset : 0;
+            const size = extSlice ? Math.min(extSlice.size > 0 ? extSlice.size : block.byteSize, maxUboSize) : block.byteSize;
             sig[n++] = uid;
+            sig[n++] = offset;
+            sig[n++] = size;
             boundUIDs.push(uid);
         }
 
         let hasExternalTexture = false;
-        for (const { kind, index, viewDimension } of schema.resources) {
+        for (const { kind, index, defaultTexOptions, samplerOptions } of schema.resources) {
             if (kind === WebGPUBindingKind.STORAGE_BUFFER) {
-                const buffer = this._resolvedBufs[index] ?? this._host.getDefaultStorageBuffer();
-                this._resolvedBufs[index] = buffer;
-                const uid = this._host.uidOf(buffer);
+                let slice = this._resolvedBufs[index];
+                if (!slice) {
+                    const defBuf = this._host.getDefaultStorageBuffer();
+                    slice = { buffer: defBuf, offset: 0, size: defBuf.size ?? 0 };
+                    this._resolvedBufs[index] = slice;
+                }
+                const uid = this._host.uidOf(slice.buffer);
                 sig[n++] = uid;
+                sig[n++] = slice.offset;
+                sig[n++] = slice.size;
                 boundUIDs.push(uid);
                 continue;
             }
@@ -938,7 +997,7 @@ export class WebGPUPassBindingTable {
                 if (external) {
                     hasExternalTexture = true;
                 } else {
-                    const view = this._resolvedTexViews[index] ?? this._host.getDefaultTextureView(viewDimension);
+                    const view = this._resolvedTexViews[index] ?? this._host.getDefaultTextureView(defaultTexOptions);
                     this._resolvedTexViews[index] = view;
                     const uid = this._host.uidOf(view);
                     sig[n++] = uid;
@@ -946,7 +1005,7 @@ export class WebGPUPassBindingTable {
                 }
             }
             if (kind === WebGPUBindingKind.SAMPLER || kind === WebGPUBindingKind.SAMPLER_TEXTURE) {
-                const sampler = this._resolvedSamplers[index] ?? this._host.getDefaultSampler();
+                const sampler = this._resolvedSamplers[index] ?? this._host.getDefaultSampler(samplerOptions);
                 this._resolvedSamplers[index] = sampler;
                 const uid = this._host.uidOf(sampler);
                 sig[n++] = uid;
@@ -996,13 +1055,28 @@ export class WebGPUPassBindingTable {
         const uboBlocks = schema.uboBlocks;
         for (let blockIndex = 0; blockIndex < uboBlocks.length; ++blockIndex) {
             const { binding, isDynamic, slotIndex, byteSize } = uboBlocks[blockIndex];
-            const buffer = this._resolvedUboBufs[blockIndex]
-                ?? (isDynamic ? ringChunk!.gpuBuffer : staticSlot!.blocks[slotIndex].gpuBuffer);
-            entries.push({ binding, resource: { buffer, offset: 0, size: byteSize } });
+            const extSlice = this._resolvedUboBufs[blockIndex];
+            if (extSlice) {
+                entries.push({
+                    binding,
+                    resource: {
+                        buffer: extSlice.buffer,
+                        offset: extSlice.offset,
+                        size: Math.min(extSlice.size > 0 ? extSlice.size : byteSize, this._host.device.limits?.maxUniformBufferBindingSize ?? 65536),
+                    },
+                });
+            } else {
+                const buffer = isDynamic ? ringChunk!.gpuBuffer : staticSlot!.blocks[slotIndex].gpuBuffer;
+                entries.push({ binding, resource: { buffer, offset: 0, size: byteSize } });
+            }
         }
         for (const { binding, kind, index, samplerBinding } of schema.resources) {
             if (kind === WebGPUBindingKind.STORAGE_BUFFER) {
-                entries.push({ binding, resource: { buffer: this._resolvedBufs[index]! } });
+                const slice = this._resolvedBufs[index]!;
+                const resource: GPUBufferBinding = slice.size > 0
+                    ? { buffer: slice.buffer, offset: slice.offset, size: slice.size }
+                    : { buffer: slice.buffer, offset: slice.offset };
+                entries.push({ binding, resource });
             } else if (kind === WebGPUBindingKind.SAMPLER) {
                 entries.push({ binding, resource: this._resolvedSamplers[index]! });
             } else {
