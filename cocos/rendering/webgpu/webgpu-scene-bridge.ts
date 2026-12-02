@@ -250,6 +250,7 @@ export class WebGPUSceneBridge
     private _emptyBGL: GPUBindGroupLayout | null = null;
     private _emptyBindGroup: GPUBindGroup | null = null;
     private readonly _layoutEntries = new Map<GPUBindGroupLayout, GPUBindGroupLayoutEntry[]>();
+    private readonly _layoutDynamicCounts = new Map<GPUBindGroupLayout, number>();
     private readonly _samplerGfxBindings = new WeakMap<GPUBindGroupLayoutEntry, number>();
     private readonly _bindGroups = new Map<string, { group: GPUBindGroup; uids: number[]; lastSerial: number }>();
     private readonly _bgEntriesScratch: GPUBindGroupEntry[] = [];
@@ -446,6 +447,16 @@ export class WebGPUSceneBridge
         return this._emptyBindGroup ??= this.device.createBindGroup({ layout: this.getEmptyBindGroupLayout(), entries: [] });
     }
 
+    public getProgramDynamicOffsetCount (
+        phaseID: number,
+        programName: string,
+        frequency: UpdateFrequency.PER_BATCH | UpdateFrequency.PER_INSTANCE,
+        storageFormatOverrides?: ReadonlyMap<number, GPUTextureFormat>,
+    ): number {
+        const layout = this._programBGL(phaseID, programName, frequency, storageFormatOverrides);
+        return this._layoutDynamicCounts.get(layout) ?? 0;
+    }
+
     public extractBindGroup (
         phaseID: number, programName: string, frequency: UpdateFrequency.PER_BATCH | UpdateFrequency.PER_INSTANCE,
         descriptorSet?: DescriptorSet | null, storageFormatOverrides?: ReadonlyMap<number, GPUTextureFormat>,
@@ -529,6 +540,11 @@ export class WebGPUSceneBridge
                 : this.device.createBindGroupLayout({ entries });
             this._bglCache.set(key, bgl);
             this._layoutEntries.set(bgl, entries);
+            let dynCount = 0;
+            for (let i = 0; i < entries.length; ++i) {
+                if (entries[i].buffer?.hasDynamicOffset) ++dynCount;
+            }
+            this._layoutDynamicCounts.set(bgl, dynCount);
         }
         return bgl;
     }
@@ -1104,6 +1120,7 @@ export class WebGPUSceneBridge
         }
         this._bglCache.clear();
         this._layoutEntries.clear();
+        this._layoutDynamicCounts.clear();
         this._bindGroups.clear();
         this._emptyBindGroup = null;
         this._standaloneViews?.release();
