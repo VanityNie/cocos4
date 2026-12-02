@@ -25,7 +25,7 @@
 import { DEBUG } from 'internal:constants';
 import { LoadOp, StoreOp } from '../../gfx';
 import type { Viewport } from '../../gfx';
-import type { ComputePass, ComputeView, CopyPass, RasterPass, RasterView, RenderGraph, ResourceGraph } from './render-graph';
+import type { ComputePass, ComputeView, CopyPass, MovePass, RasterPass, RasterView, RenderGraph, ResolvePass, ResourceGraph } from './render-graph';
 import { RenderGraphValue } from './render-graph';
 import { AccessType, AttachmentType, ResolveFlags, ResourceFlags, ResourceResidency } from './types';
 
@@ -288,6 +288,34 @@ export class WebGPUGraphCompilerPlan {
             }
             return true;
         }
+        if (kind === RenderGraphValue.Resolve) {
+            const pass = rg.value(RenderGraphValue.Resolve, vertID);
+            let alive = false;
+            for (const p of pass.resolvePairs) {
+                if (this._isNeeded(resGraph, p.target)) { alive = true; break; }
+            }
+            if (!alive) return false;
+            for (let i = pass.resolvePairs.length - 1; i >= 0; --i) {
+                const p = pass.resolvePairs[i];
+                this._setNeeded(resGraph, p.target, 0);
+                this._setNeeded(resGraph, p.source, 1);
+            }
+            return true;
+        }
+        if (kind === RenderGraphValue.Move) {
+            const pass = rg.value(RenderGraphValue.Move, vertID);
+            let alive = false;
+            for (const p of pass.movePairs) {
+                if (this._isNeeded(resGraph, p.target)) { alive = true; break; }
+            }
+            if (!alive) return false;
+            for (let i = pass.movePairs.length - 1; i >= 0; --i) {
+                const p = pass.movePairs[i];
+                this._setNeeded(resGraph, p.target, 0);
+                this._setNeeded(resGraph, p.source, 1);
+            }
+            return true;
+        }
         return false;
     }
 
@@ -319,6 +347,21 @@ export class WebGPUGraphCompilerPlan {
             for (const p of pass.copyPairs) {
                 this._touch(resGraph, p.source, step, ResourceFlags.TRANSFER_SRC);
                 this._touch(resGraph, p.target, step, ResourceFlags.TRANSFER_DST);
+            }
+        } else if (type === RenderGraphValue.Resolve) {
+            const pass = obj as ResolvePass;
+            for (const rp of pass.resolvePairs) {
+                const flag = (rp.resolveFlags & (ResolveFlags.DEPTH | ResolveFlags.STENCIL))
+                    ? ResourceFlags.DEPTH_STENCIL_ATTACHMENT
+                    : ResourceFlags.COLOR_ATTACHMENT;
+                this._touch(resGraph, rp.source, step, flag | ResourceFlags.TRANSFER_SRC);
+                this._touch(resGraph, rp.target, step, flag | ResourceFlags.TRANSFER_DST);
+            }
+        } else if (type === RenderGraphValue.Move) {
+            const pass = obj as MovePass;
+            for (const mp of pass.movePairs) {
+                this._touch(resGraph, mp.source, step, ResourceFlags.TRANSFER_SRC);
+                this._touch(resGraph, mp.target, step, ResourceFlags.TRANSFER_DST);
             }
         }
     }
