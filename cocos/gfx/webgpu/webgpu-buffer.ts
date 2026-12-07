@@ -32,7 +32,7 @@ import {
     BufferInfo,
     BufferViewInfo,
 } from '../base/define';
-import { WebGPUDeviceManager } from './define';
+import { bumpWebGPUResourceEpoch, WebGPUDeviceManager } from './define';
 import {
     WebGPUCmdFuncCreateBuffer,
     WebGPUCmdFuncDestroyBuffer,
@@ -41,12 +41,80 @@ import {
 } from './webgpu-commands';
 import { IWebGPUGPUBuffer as IWebGPUBuffer } from './webgpu-gpu-objects';
 
+const MAX_POOLED_UNIFORM_SIZE = 4096;
+const UNIFORM_SLAB_SIZE = 2 * 1024 * 1024;
+const UNIFORM_SLAB_USAGE = 0x40 | 0x08; // UNIFORM | COPY_DST
+const UNIFORM_POOL_EXCLUDED_USAGE = BufferUsageBit.STORAGE | BufferUsageBit.VERTEX
+    | BufferUsageBit.INDEX | BufferUsageBit.INDIRECT | BufferUsageBit.TRANSFER_SRC;
+
+interface UniformBufferSlab {
+    gpuBuffer: GPUBuffer;
+    slotSize: number;
+    nextOffset: number;
+    freeOffsets: number[];
+    cpuData: Uint8Array;
+    dirtyMin: number;
+    dirtyMax: number;
+    isDirty: boolean;
+}
+
+const uniformBufferPools = new WeakMap<GPUDevice, Map<number, UniformBufferSlab[]>>();
+const dirtyUniformSlabs = new WeakMap<GPUDevice, UniformBufferSlab[]>();
+const batchedUniformDevices = new WeakSet<GPUDevice>();
+const uniformUploadScratch = new Uint8Array(MAX_POOLED_UNIFORM_SIZE);
+
+function markUniformSlabDirty (device: GPUDevice, slab: UniformBufferSlab, start: number, end: number): void {
+    if (start < slab.dirtyMin) slab.dirtyMin = start;
+    if (end > slab.dirtyMax) slab.dirtyMax = end;
+    if (!slab.isDirty) {
+        slab.isDirty = true;
+        let list = dirtyUniformSlabs.get(device);
+        if (!list) {
+            list = [];
+            dirtyUniformSlabs.set(device, list);
+        }
+        list.push(slab);
+    }
+}
+
+export function enableWebGPUSmallUBOBatching (device: GPUDevice, enabled: boolean): void {
+    if (enabled) {
+        batchedUniformDevices.add(device);
+    } else {
+        flushWebGPUSmallUBOPool(device);
+        batchedUniformDevices.delete(device);
+    }
+}
+
+export function flushWebGPUSmallUBOPool (device: GPUDevice): void {
+    const list = dirtyUniformSlabs.get(device);
+    if (!list || list.length === 0) return;
+    const queue = device.queue;
+    for (let i = 0; i < list.length; ++i) {
+        const slab = list[i];
+        if (slab.cpuData && slab.dirtyMax > slab.dirtyMin) {
+            queue.writeBuffer(slab.gpuBuffer, slab.dirtyMin, slab.cpuData, slab.dirtyMin, slab.dirtyMax - slab.dirtyMin);
+        }
+        slab.dirtyMin = UNIFORM_SLAB_SIZE;
+        slab.dirtyMax = 0;
+        slab.isDirty = false;
+    }
+    list.length = 0;
+}
+
+function getUniformSlotSize (device: GPUDevice, size: number): number {
+    const alignment = Math.max(256, device.limits?.minUniformBufferOffsetAlignment ?? 256);
+    const bucketSize = 2 ** Math.ceil(Math.log2(size));
+    return Math.ceil(bucketSize / alignment) * alignment;
+}
+
 export class WebGPUBuffer extends Buffer {
     get gpuBuffer (): IWebGPUBuffer {
         return this._gpuBuffer!;
     }
 
     private _gpuBuffer: IWebGPUBuffer | null = null;
+    private _uniformSlab: UniformBufferSlab | null = null;
     private _indirectBuffer: IndirectBuffer | null = null;
     private _hasChange: boolean = false;
     get hasChange (): boolean {
@@ -78,7 +146,7 @@ export class WebGPUBuffer extends Buffer {
                 indirects: buffer.gpuBuffer.indirects,
                 gpuTarget: buffer.gpuBuffer.gpuTarget,
                 gpuBuffer: buffer.gpuBuffer.gpuBuffer,
-                gpuOffset: info.offset,
+                gpuOffset: buffer.gpuBuffer.gpuOffset + info.offset,
                 flags: this._flags,
                 drawIndirectByIndex: false,
             };
@@ -112,21 +180,36 @@ export class WebGPUBuffer extends Buffer {
                 this._gpuBuffer.indirects = this._indirectBuffer!.drawInfos;
             }
             const device = WebGPUDeviceManager.instance;
-            WebGPUCmdFuncCreateBuffer(device, this._gpuBuffer);
+            const nativeDevice = device.nativeDevice;
+            const globals = globalThis as { __COCOS_WEBGPU_DISABLE_UBO_POOL__?: boolean };
+            if (nativeDevice && this._size > 0 && this._size <= MAX_POOLED_UNIFORM_SIZE
+                && (this._usage & BufferUsageBit.UNIFORM) !== 0 && (this._usage & UNIFORM_POOL_EXCLUDED_USAGE) === 0
+                && globals.__COCOS_WEBGPU_DISABLE_UBO_POOL__ !== true) {
+                this._allocateUniformSlot(nativeDevice, this._gpuBuffer, getUniformSlotSize(nativeDevice, this._size));
+            } else {
+                WebGPUCmdFuncCreateBuffer(device, this._gpuBuffer);
+            }
 
             device.memoryStatus.bufferSize += this._size;
         }
+        bumpWebGPUResourceEpoch();
     }
 
     public destroy (): void {
         if (this._gpuBuffer) {
             if (!this._isBufferView) {
                 const device = WebGPUDeviceManager.instance;
-                WebGPUCmdFuncDestroyBuffer(device, this._gpuBuffer);
+                if (this._uniformSlab) {
+                    this._uniformSlab.freeOffsets.push(this._gpuBuffer.gpuOffset);
+                    this._uniformSlab = null;
+                } else {
+                    WebGPUCmdFuncDestroyBuffer(device, this._gpuBuffer);
+                }
                 device.memoryStatus.bufferSize -= this._size;
             }
             this._hasChange = true;
             this._gpuBuffer = null;
+            bumpWebGPUResourceEpoch();
         }
     }
 
@@ -143,14 +226,29 @@ export class WebGPUBuffer extends Buffer {
         this._count = this._size / this._stride;
         this._hasChange = true;
         if (this._gpuBuffer) {
+            const device = WebGPUDeviceManager.instance;
             this._gpuBuffer.size = this._size;
-            if (this._size > 0) {
-                const device = WebGPUDeviceManager.instance;
+            const oldSlab = this._uniformSlab;
+            if (oldSlab) {
+                const nativeDevice = device.nativeDevice!;
+                const slotSize = size > 0 && size <= MAX_POOLED_UNIFORM_SIZE ? getUniformSlotSize(nativeDevice, size) : 0;
+                if (slotSize !== oldSlab.slotSize) {
+                    const oldOffset = this._gpuBuffer.gpuOffset;
+                    if (slotSize > 0) {
+                        this._allocateUniformSlot(nativeDevice, this._gpuBuffer, slotSize);
+                    } else {
+                        WebGPUCmdFuncCreateBuffer(device, this._gpuBuffer);
+                        this._gpuBuffer.gpuOffset = 0;
+                        this._uniformSlab = null;
+                    }
+                    oldSlab.freeOffsets.push(oldOffset);
+                }
+            } else if (this._size > 0) {
                 WebGPUCmdFuncResizeBuffer(device, this._gpuBuffer);
-                device.memoryStatus.bufferSize -= oldSize;
-                device.memoryStatus.bufferSize += this._size;
             }
+            device.memoryStatus.bufferSize += this._size - oldSize;
         }
+        bumpWebGPUResourceEpoch();
     }
 
     public update (buffer: BufferSource, size?: number): void {
@@ -159,13 +257,14 @@ export class WebGPUBuffer extends Buffer {
             return;
         }
 
+        const data = buffer as ArrayBuffer | ArrayBufferView;
         let buffSize: number;
         if (size !== undefined) {
             buffSize = size;
         } else if (this._usage & BufferUsageBit.INDIRECT) {
             buffSize = 0;
         } else {
-            buffSize = (buffer as ArrayBuffer).byteLength;
+            buffSize = data.byteLength;
         }
         // Make sure buffSize is a multiple of 4
         buffSize = Math.ceil(buffSize / 4.0) * 4;
@@ -175,6 +274,27 @@ export class WebGPUBuffer extends Buffer {
         this._hasChange = true;
         const device = WebGPUDeviceManager.instance;
 
+        if (this._uniformSlab) {
+            const { gpuBuffer, gpuOffset } = this._gpuBuffer!;
+            const nativeDevice = device.nativeDevice!;
+            const slab = this._uniformSlab;
+            const cpuData = slab.cpuData;
+            const view = ArrayBuffer.isView(data) ? data : null;
+            const srcBytes = view ? view.buffer : data as ArrayBuffer;
+            const srcOffset = view ? view.byteOffset : 0;
+            const copyLen = Math.min(data.byteLength, buffSize);
+            cpuData.set(new Uint8Array(srcBytes, srcOffset, copyLen), gpuOffset);
+            if (copyLen < buffSize) {
+                cpuData.fill(0, gpuOffset + copyLen, gpuOffset + buffSize);
+            }
+            if (batchedUniformDevices.has(nativeDevice)) {
+                markUniformSlabDirty(nativeDevice, slab, gpuOffset, gpuOffset + buffSize);
+            } else {
+                nativeDevice.queue.writeBuffer(gpuBuffer!, gpuOffset, cpuData, gpuOffset, buffSize);
+            }
+            return;
+        }
+
         WebGPUCmdFuncUpdateBuffer(
             device,
             this._gpuBuffer!,
@@ -182,5 +302,51 @@ export class WebGPUBuffer extends Buffer {
             0,
             buffSize,
         );
+    }
+
+    private _allocateUniformSlot (device: GPUDevice, gpuBuffer: IWebGPUBuffer, slotSize: number): void {
+        let buckets = uniformBufferPools.get(device);
+        if (!buckets) {
+            buckets = new Map();
+            uniformBufferPools.set(device, buckets);
+        }
+        let slabs = buckets.get(slotSize);
+        if (!slabs) {
+            slabs = [];
+            buckets.set(slotSize, slabs);
+        }
+        let slab = slabs.find((entry) => entry.freeOffsets.length > 0 || entry.nextOffset + slotSize <= UNIFORM_SLAB_SIZE);
+        if (!slab) {
+            slab = {
+                gpuBuffer: device.createBuffer({ size: UNIFORM_SLAB_SIZE, usage: UNIFORM_SLAB_USAGE }),
+                slotSize,
+                nextOffset: 0,
+                freeOffsets: [],
+                cpuData: new Uint8Array(UNIFORM_SLAB_SIZE),
+                dirtyMin: UNIFORM_SLAB_SIZE,
+                dirtyMax: 0,
+                isDirty: false,
+            };
+            slabs.push(slab);
+        }
+
+        let offset = slab.freeOffsets.pop();
+        if (offset === undefined) {
+            offset = slab.nextOffset;
+            slab.nextOffset += slotSize;
+        } else {
+            // 清零已回收的槽位，保证新缓冲区的初始内容为零。
+            const clearSize = Math.min(slotSize, MAX_POOLED_UNIFORM_SIZE);
+            slab.cpuData.fill(0, offset, offset + clearSize);
+            if (batchedUniformDevices.has(device)) {
+                markUniformSlabDirty(device, slab, offset, offset + clearSize);
+            } else {
+                device.queue.writeBuffer(slab.gpuBuffer, offset, slab.cpuData, offset, clearSize);
+            }
+        }
+        this._uniformSlab = slab;
+        gpuBuffer.gpuBuffer = slab.gpuBuffer;
+        gpuBuffer.gpuOffset = offset;
+        gpuBuffer.gpuTarget = UNIFORM_SLAB_USAGE;
     }
 }

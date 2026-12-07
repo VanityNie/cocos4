@@ -33,7 +33,7 @@ import {
     TextureUsageBit,
 } from '../base/define';
 import { Texture } from '../base/texture';
-import { WebGPUDeviceManager } from './define';
+import { bumpWebGPUResourceEpoch, WebGPUDeviceManager } from './define';
 import {
     GFXFormatToWGPUFormat,
     WebGPUCmdFuncCreateTexture,
@@ -148,6 +148,7 @@ export class WebGPUTexture extends Texture {
             this._lodLevel = viewInfo.baseLevel;
             this._gpuTexture = (viewInfo.texture as WebGPUTexture)._gpuTexture;
         }
+        bumpWebGPUResourceEpoch();
     }
 
     set gpuFormat (val: GPUTextureFormat) {
@@ -157,6 +158,7 @@ export class WebGPUTexture extends Texture {
             this._gpuTexture.format =  WGPUFormatToGFXFormat(val);
             WebGPUCmdFuncCreateTexture(device, this._gpuTexture);
             this._hasChange = true;
+            bumpWebGPUResourceEpoch();
         }
     }
 
@@ -178,12 +180,14 @@ export class WebGPUTexture extends Texture {
         this._hasChange = true;
         if (this._isTextureView || (!this._isTextureView && !this._gpuTexture)) {
             this._gpuTexture = null;
+            bumpWebGPUResourceEpoch();
             return;
         }
         WebGPUCmdFuncDestroyTexture(this._gpuTexture!);
         const device = WebGPUDeviceManager.instance;
         device.memoryStatus.textureSize -= this._size;
         this._gpuTexture = null;
+        bumpWebGPUResourceEpoch();
     }
 
     public resize (width: number, height: number): void {
@@ -196,6 +200,7 @@ export class WebGPUTexture extends Texture {
             this._info.levelCount = Math.min(this._info.levelCount, WebGPUTexture.getLevelCount(width, height));
         }
         this._hasChange = true;
+        bumpWebGPUResourceEpoch();
         const oldSize = this._size;
         this._info.width = width;
         this._info.height = height;

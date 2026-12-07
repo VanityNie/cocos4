@@ -32,6 +32,11 @@ import { GFXObject, ObjectType, DescriptorSetInfo, DESCRIPTOR_BUFFER_TYPE, DESCR
  * @en GFX descriptor sets.
  * @zh GFX 描述符集组。
  */
+let _dsBindingEpoch = 1;
+export function getDescriptorSetBindingEpoch (): number {
+    return _dsBindingEpoch;
+}
+
 export abstract class DescriptorSet extends GFXObject {
     get layout (): DescriptorSetLayout {
         return this._layout!;
@@ -47,6 +52,7 @@ export abstract class DescriptorSet extends GFXObject {
     protected _samplers: Sampler[] = [];
     /** @mangle */
     protected _isDirty = false;
+    public bindingVersion = 0;
 
     constructor () {
         super(ObjectType.DESCRIPTOR_SET);
@@ -72,6 +78,8 @@ export abstract class DescriptorSet extends GFXObject {
             if (this._buffers[descriptorIndex + index] !== buffer) {
                 this._buffers[descriptorIndex + index] = buffer;
                 this._isDirty = true;
+                ++this.bindingVersion;
+                ++_dsBindingEpoch;
             }
         }
     }
@@ -90,6 +98,8 @@ export abstract class DescriptorSet extends GFXObject {
             if (this._samplers[descriptorIndex + index] !== sampler) {
                 this._samplers[descriptorIndex + index] = sampler;
                 this._isDirty = true;
+                ++this.bindingVersion;
+                ++_dsBindingEpoch;
             }
         }
     }
@@ -108,6 +118,8 @@ export abstract class DescriptorSet extends GFXObject {
             if (this._textures[descriptorIndex + index] !== texture) {
                 this._textures[descriptorIndex + index] = texture;
                 this._isDirty = true;
+                ++this.bindingVersion;
+                ++_dsBindingEpoch;
             }
         }
     }

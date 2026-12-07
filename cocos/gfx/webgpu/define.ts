@@ -40,6 +40,14 @@ export class WebGPUDeviceManager {
     private static _instance: WebGPUDevice | null = null;
 }
 
+let _webgpuResourceEpoch = 1;
+export function getWebGPUResourceEpoch (): number {
+    return _webgpuResourceEpoch;
+}
+export function bumpWebGPUResourceEpoch (): void {
+    ++_webgpuResourceEpoch;
+}
+
 function hashCombine (hash, currHash: number): number {
     return currHash ^= (hash >>> 0) + 0x9e3779b9 + (currHash << 6) + (currHash >> 2);
 }
