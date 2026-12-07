@@ -651,7 +651,10 @@ export class WebGPUPassBindingTable {
                     const viewDimension = gfxViewDimensionToGPU(block.viewDimension);
                     const multisampled = block.viewDimension === ViewDimension.TEX2DMS
                         || block.viewDimension === ViewDimension.TEX2DMS_ARRAY;
-                    const sampleType = gfxSampleTypeToGPU(block.sampleType ?? SampleType.FLOAT, multisampled);
+                    let sampleType = gfxSampleTypeToGPU(block.sampleType ?? SampleType.FLOAT, multisampled);
+                    if (sampleType === 'float' && this._host.device.features && !this._host.device.features.has('float32-filterable')) {
+                        sampleType = 'unfilterable-float';
+                    }
                     const storageFormat = kind === WebGPUBindingKind.STORAGE_TEXTURE
                         ? this._host.resolveStorageImageFormat?.(block.format, binding, descriptorID, overrides)
                             ?? gfxFormatToGPUTextureFormat(block.format) ?? overrides?.get(binding) ?? 'rgba8unorm'

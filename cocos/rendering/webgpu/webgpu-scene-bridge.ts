@@ -43,6 +43,7 @@ import type {
     Texture,
 } from '../../gfx';
 import type { Pass } from '../../render-scene/core/pass';
+import { getWebGPUResourceEpoch } from '../../gfx/webgpu/define';
 import {
     DescriptorTypeOrder,
     LayoutGraphDataValue,
@@ -231,6 +232,41 @@ function isGPUBufferLike (val: unknown): val is GPUBuffer {
  * Single read-only unwrap and extract boundary between Cocos scene/asset objects
  * and the pure-native WebGPU rendering core (`cocos/rendering/webgpu/*`).
  */
+export interface CompiledSlotMeta {
+    readonly kind: 0 | 1 | 2; // 0=buffer, 1=sampler, 2=texture
+    readonly binding: number;
+    readonly gfxBinding: number;
+    readonly isUniform: boolean;
+    readonly samplerOptions?: WebGPUSamplerBindingOptions;
+    readonly viewRole?: 'sampled' | 'storage';
+    readonly viewDimension?: GPUTextureViewDimension;
+    readonly sampleType?: GPUTextureSampleType;
+    readonly multisampled?: boolean;
+    readonly storageFormat?: GPUTextureFormat;
+}
+
+export interface WebGPUProgramLayoutInfo {
+    readonly programData: object | undefined;
+    readonly pipelineLayout: GPUPipelineLayout;
+    readonly bgl1: GPUBindGroupLayout;
+    readonly bgl2: GPUBindGroupLayout;
+    readonly dynCount1: number;
+    readonly dynCount2: number;
+    readonly slots1: readonly CompiledSlotMeta[] | null;
+    readonly slots2: readonly CompiledSlotMeta[] | null;
+}
+
+interface FastBindGroupRecord {
+    bgl: GPUBindGroupLayout;
+    group: GPUBindGroup;
+    cacheEntry: { group: GPUBindGroup; uids: number[]; lastSerial: number };
+    evictEpoch: number;
+    dsVersion: number;
+    resEpoch: number;
+    refs: (object | number | string | boolean | null | undefined)[];
+    extra?: Map<GPUBindGroupLayout, FastBindGroupRecord>;
+}
+
 export class WebGPUSceneBridge
     implements IWebGPUResourceHost, IWebGPUPipelineHost, IWebGPUBindingHost {
     public readonly device: GPUDevice;
@@ -250,9 +286,13 @@ export class WebGPUSceneBridge
     private _emptyBGL: GPUBindGroupLayout | null = null;
     private _emptyBindGroup: GPUBindGroup | null = null;
     private readonly _layoutEntries = new Map<GPUBindGroupLayout, GPUBindGroupLayoutEntry[]>();
+    private readonly _compiledSlots = new Map<GPUBindGroupLayout, CompiledSlotMeta[]>();
     private readonly _layoutDynamicCounts = new Map<GPUBindGroupLayout, number>();
     private readonly _samplerGfxBindings = new WeakMap<GPUBindGroupLayoutEntry, number>();
     private readonly _bindGroups = new Map<string, { group: GPUBindGroup; uids: number[]; lastSerial: number }>();
+    private _dsFastBindGroups = new WeakMap<DescriptorSet, FastBindGroupRecord>();
+    private _evictEpoch = 0;
+    private readonly _programLayoutCache = new Map<number, Map<string, WebGPUProgramLayoutInfo>>();
     private readonly _bgEntriesScratch: GPUBindGroupEntry[] = [];
     private readonly _bgUidsScratch: number[] = [];
     private readonly _bglCache = new Map<string, GPUBindGroupLayout>();
@@ -275,7 +315,7 @@ export class WebGPUSceneBridge
         this._resourceGraph = init.resourceGraph;
         this._samplerBindingOffset = init.samplerBindingOffset ?? DEFAULT_SAMPLER_BINDING_OFFSET;
         this.float32Filterable = init.float32Filterable
-            ?? (typeof init.device.features?.has === 'function' && init.device.features.has('float32-filterable'));
+            ?? (typeof init.device.features?.has === 'function' ? init.device.features.has('float32-filterable') : true);
     }
 
     public static fromGfxDevice (
@@ -314,13 +354,28 @@ export class WebGPUSceneBridge
         this._serial = serial;
     }
 
+    public get serial (): number {
+        return this._serial;
+    }
+
+    public get evictEpoch (): number {
+        return this._evictEpoch;
+    }
+
     public endFrameSweep (maxIdleFrames = DEFAULT_PASS_BINDING_IDLE_FRAMES): void {
+        if (maxIdleFrames > 0 && this._bindGroups.size > 4096 && (this._serial & 31) !== 0) {
+            this._standaloneViews?.endFrameSweep(maxIdleFrames);
+            return;
+        }
         const cutoff = this._serial - maxIdleFrames;
+        let evicted = false;
         for (const [key, entry] of this._bindGroups) {
             if (entry.lastSerial < cutoff) {
                 this._bindGroups.delete(key);
+                evicted = true;
             }
         }
+        if (evicted) ++this._evictEpoch;
         this._standaloneViews?.endFrameSweep(maxIdleFrames);
     }
 
@@ -387,11 +442,69 @@ export class WebGPUSceneBridge
         );
     }
 
+    public getProgramLayoutInfo (phaseID: number, programName: string): WebGPUProgramLayoutInfo {
+        const lg = this._layoutGraph;
+        let currentProgramData: object | undefined;
+        if (phaseID !== INVALID_ID && lg.h(LayoutGraphDataValue.RenderPhase, phaseID)) {
+            const phase = lg.value(LayoutGraphDataValue.RenderPhase, phaseID);
+            const index = phase.shaderIndex.get(programName);
+            if (index !== undefined) currentProgramData = phase.shaderPrograms[index];
+        }
+        let byProg = this._programLayoutCache.get(phaseID);
+        if (byProg) {
+            const cached = byProg.get(programName);
+            if (cached && cached.programData === currentProgramData) return cached;
+        } else {
+            byProg = new Map();
+            this._programLayoutCache.set(phaseID, byProg);
+        }
+        const empty = this.getEmptyBindGroupLayout();
+        let set0 = empty;
+        let set1 = empty;
+        let set2 = empty;
+        let set3 = empty;
+        if (phaseID !== INVALID_ID) {
+            const parentID = lg.getParent(phaseID);
+            if (parentID !== INVALID_ID) {
+                set0 = this.getBindGroupLayout(parentID, UpdateFrequency.PER_PASS) ?? empty;
+            }
+            if (set0 === empty) {
+                set0 = this.getBindGroupLayout(phaseID, UpdateFrequency.PER_PASS) ?? empty;
+            }
+            set3 = this.getBindGroupLayout(phaseID, UpdateFrequency.PER_PHASE) ?? empty;
+            set1 = this._programBGL(phaseID, programName, UpdateFrequency.PER_BATCH);
+            set2 = this._programBGL(phaseID, programName, UpdateFrequency.PER_INSTANCE);
+        }
+        const key = `${this.uidOf(set0)}|${this.uidOf(set1)}|${this.uidOf(set2)}|${this.uidOf(set3)}`;
+        let pl = this._pipelineLayoutCache.get(key);
+        if (!pl) {
+            pl = this.device.createPipelineLayout({
+                bindGroupLayouts: [set0, set1, set2, set3],
+            });
+            this._pipelineLayoutCache.set(key, pl);
+        }
+        const rec: WebGPUProgramLayoutInfo = {
+            programData: currentProgramData,
+            pipelineLayout: pl,
+            bgl1: set1,
+            bgl2: set2,
+            dynCount1: this._layoutDynamicCounts.get(set1) ?? 0,
+            dynCount2: this._layoutDynamicCounts.get(set2) ?? 0,
+            slots1: set1 === empty ? null : (this._compiledSlots.get(set1) ?? null),
+            slots2: set2 === empty ? null : (this._compiledSlots.get(set2) ?? null),
+        };
+        byProg.set(programName, rec);
+        return rec;
+    }
+
     public getPipelineLayout (
         phaseID: number,
         programName: string,
         storageFormatOverrides?: ReadonlyMap<number, GPUTextureFormat>,
     ): GPUPipelineLayout {
+        if (!storageFormatOverrides || storageFormatOverrides.size === 0) {
+            return this.getProgramLayoutInfo(phaseID, programName).pipelineLayout;
+        }
         const lg = this._layoutGraph;
         const empty = this.getEmptyBindGroupLayout();
 
@@ -453,72 +566,242 @@ export class WebGPUSceneBridge
         frequency: UpdateFrequency.PER_BATCH | UpdateFrequency.PER_INSTANCE,
         storageFormatOverrides?: ReadonlyMap<number, GPUTextureFormat>,
     ): number {
+        if (!storageFormatOverrides || storageFormatOverrides.size === 0) {
+            const rec = this.getProgramLayoutInfo(phaseID, programName);
+            return frequency === UpdateFrequency.PER_BATCH ? rec.dynCount1 : rec.dynCount2;
+        }
         const layout = this._programBGL(phaseID, programName, frequency, storageFormatOverrides);
         return this._layoutDynamicCounts.get(layout) ?? 0;
+    }
+
+    public extractBindGroupFastWithEntry (
+        layout: GPUBindGroupLayout,
+        layoutSlots: readonly CompiledSlotMeta[] | null,
+        descriptorSet?: DescriptorSet | null,
+    ): { group: GPUBindGroup; cacheEntry: { lastSerial: number } | null } {
+        if (!layoutSlots) return { group: this.getEmptyBindGroup(), cacheEntry: null };
+        const group = this._extractBindGroupWithLayout(layout, layoutSlots, descriptorSet, true);
+        const head = descriptorSet ? this._dsFastBindGroups.get(descriptorSet) : undefined;
+        const fast = head ? (head.bgl === layout ? head : head.extra?.get(layout)) : undefined;
+        return { group, cacheEntry: fast?.cacheEntry ?? null };
+    }
+
+    public extractBindGroupFast (
+        layout: GPUBindGroupLayout,
+        layoutSlots: readonly CompiledSlotMeta[] | null,
+        descriptorSet?: DescriptorSet | null,
+    ): GPUBindGroup {
+        if (!layoutSlots) return this.getEmptyBindGroup();
+        return this._extractBindGroupWithLayout(layout, layoutSlots, descriptorSet, true);
     }
 
     public extractBindGroup (
         phaseID: number, programName: string, frequency: UpdateFrequency.PER_BATCH | UpdateFrequency.PER_INSTANCE,
         descriptorSet?: DescriptorSet | null, storageFormatOverrides?: ReadonlyMap<number, GPUTextureFormat>,
     ): GPUBindGroup {
-        const layout = this._programBGL(phaseID, programName, frequency, storageFormatOverrides);
-        if (layout === this.getEmptyBindGroupLayout()) return this.getEmptyBindGroup();
+        const noOverrides = !storageFormatOverrides || storageFormatOverrides.size === 0;
+        let layout: GPUBindGroupLayout;
+        let layoutSlots: readonly CompiledSlotMeta[] | null;
+        if (noOverrides) {
+            const rec = this.getProgramLayoutInfo(phaseID, programName);
+            layout = frequency === UpdateFrequency.PER_BATCH ? rec.bgl1 : rec.bgl2;
+            layoutSlots = frequency === UpdateFrequency.PER_BATCH ? rec.slots1 : rec.slots2;
+        } else {
+            layout = this._programBGL(phaseID, programName, frequency, storageFormatOverrides);
+            layoutSlots = layout === this.getEmptyBindGroupLayout() ? null : (this._compiledSlots.get(layout) ?? null);
+        }
+        if (!layoutSlots) return this.getEmptyBindGroup();
+        return this._extractBindGroupWithLayout(layout, layoutSlots, descriptorSet, noOverrides);
+    }
+
+    private _extractBindGroupWithLayout (
+        layout: GPUBindGroupLayout,
+        layoutSlots: readonly CompiledSlotMeta[],
+        descriptorSet: DescriptorSet | null | undefined,
+        useFastCache: boolean,
+    ): GPUBindGroup {
+        const dsVer = descriptorSet ? (descriptorSet as unknown as { bindingVersion?: number }).bindingVersion : undefined;
+        const resEpoch = getWebGPUResourceEpoch();
+        if (descriptorSet && useFastCache) {
+            const head = this._dsFastBindGroups.get(descriptorSet);
+            const fast = head ? (head.bgl === layout ? head : head.extra?.get(layout)) : undefined;
+            if (fast && fast.evictEpoch === this._evictEpoch) {
+                if (dsVer !== undefined && fast.dsVersion === dsVer && fast.resEpoch === resEpoch) {
+                    fast.cacheEntry.lastSerial = this._serial;
+                    return fast.group;
+                }
+                const refs = fast.refs;
+                let match = true;
+                let r = 0;
+                for (let i = 0; i < layoutSlots.length; ++i) {
+                    const slot = layoutSlots[i];
+                    if (slot.kind === 0) {
+                        const raw = descriptorSet.getBuffer(slot.binding) as unknown as NativeGfxBufferShape | null | undefined;
+                        const inner = raw?.gpuBuffer;
+                        const nativeBuf = inner?.gpuBuffer ?? (!raw || 'gpuBuffer' in raw ? null : raw);
+                        const off = inner?.gpuOffset ?? 0;
+                        const sz = inner?.size ?? raw?.size ?? (nativeBuf ? (nativeBuf as GPUBuffer).size : 0);
+                        if (refs[r] !== nativeBuf || refs[r + 1] !== off || refs[r + 2] !== sz) {
+                            match = false;
+                            break;
+                        }
+                        r += 3;
+                    } else if (slot.kind === 1) {
+                        const sampler = descriptorSet.getSampler(slot.gfxBinding) as unknown as {
+                            samplerInfo?: Readonly<SamplerInfo>;
+                            info?: Readonly<SamplerInfo>;
+                        } | null | undefined;
+                        const info = sampler?.samplerInfo ?? sampler?.info;
+                        if (refs[r] !== sampler
+                            || refs[r + 1] !== info?.minFilter
+                            || refs[r + 2] !== info?.magFilter
+                            || refs[r + 3] !== info?.mipFilter
+                            || refs[r + 4] !== info?.addressU
+                            || refs[r + 5] !== info?.addressV
+                            || refs[r + 6] !== info?.addressW
+                            || refs[r + 7] !== info?.maxAnisotropy
+                            || refs[r + 8] !== info?.cmpFunc) {
+                            match = false;
+                            break;
+                        }
+                        r += 9;
+                    } else {
+                        const tex = descriptorSet.getTexture(slot.binding) as unknown as NativeGfxTextureShape | null | undefined;
+                        const nativeTex = tex ? this.unwrapTexture(tex) : null;
+                        const vi = tex && (tex.isTextureView === true || !tex.info) ? tex.viewInfo : undefined;
+                        if (refs[r] !== tex
+                            || refs[r + 1] !== nativeTex
+                            || refs[r + 2] !== vi?.format
+                            || refs[r + 3] !== vi?.baseLevel
+                            || refs[r + 4] !== vi?.levelCount
+                            || refs[r + 5] !== vi?.baseLayer
+                            || refs[r + 6] !== vi?.layerCount
+                            || refs[r + 7] !== (vi?.type ?? vi?.textureType)) {
+                            match = false;
+                            break;
+                        }
+                        r += 8;
+                    }
+                }
+                if (match) {
+                    if (dsVer !== undefined) {
+                        fast.dsVersion = dsVer;
+                        fast.resEpoch = resEpoch;
+                    }
+                    fast.cacheEntry.lastSerial = this._serial;
+                    return fast.group;
+                }
+            }
+        }
+
         const entries = this._bgEntriesScratch;
         const uids = this._bgUidsScratch;
         entries.length = 0;
         uids.length = 0;
+        const snapshotRefs: (object | number | string | boolean | null | undefined)[] | null = (descriptorSet && useFastCache) ? [] : null;
         let key = String(this.uidOf(layout));
-        for (const slot of this._layoutEntries.get(layout)!) {
+        for (let i = 0; i < layoutSlots.length; ++i) {
+            const slot = layoutSlots[i];
             const { binding } = slot;
             let resource: GPUBindingResource;
             let uid: number;
-            if (slot.buffer) {
-                const slice = this.unwrapBufferSlice(descriptorSet?.getBuffer(binding));
+            if (slot.kind === 0) {
+                const rawBuf = descriptorSet?.getBuffer(binding);
+                const slice = this.unwrapBufferSlice(rawBuf);
                 const buffer = slice?.buffer ?? this.getDefaultStorageBuffer();
                 const offset = slice?.offset ?? 0;
                 let size = (slice && slice.size > 0) ? slice.size : Math.max(0, buffer.size - offset);
-                if (slot.buffer.type === 'uniform') size = Math.min(size, this.device.limits?.maxUniformBufferBindingSize ?? 65536);
+                if (slot.isUniform) size = Math.min(size, this.device.limits?.maxUniformBufferBindingSize ?? 65536);
                 resource = { buffer, offset, size };
                 uid = this.uidOf(buffer);
                 key += `:${offset}:${size}`;
-            } else if (slot.sampler) {
-                const sampler = descriptorSet?.getSampler(this._samplerGfxBindings.get(slot) ?? binding);
-                const comparison = slot.sampler.type === 'comparison';
-                const nonFiltering = slot.sampler.type === 'non-filtering';
-                const options = comparison
-                    ? (nonFiltering ? SAMPLER_OPT_COMPARISON_NON_FILTERING : SAMPLER_OPT_COMPARISON)
-                    : (nonFiltering ? SAMPLER_OPT_NON_FILTERING : SAMPLER_OPT_DEFAULT);
+                if (snapshotRefs) {
+                    const raw = rawBuf as unknown as NativeGfxBufferShape | null | undefined;
+                    const inner = raw?.gpuBuffer;
+                    const nativeBuf = inner?.gpuBuffer ?? (!raw || 'gpuBuffer' in raw ? null : raw);
+                    const off = inner?.gpuOffset ?? 0;
+                    const sz = inner?.size ?? raw?.size ?? (nativeBuf ? (nativeBuf as GPUBuffer).size : 0);
+                    snapshotRefs.push(nativeBuf, off, sz);
+                }
+            } else if (slot.kind === 1) {
+                const sampler = descriptorSet?.getSampler(slot.gfxBinding);
+                const options = slot.samplerOptions!;
                 resource = (sampler && this.unwrapSampler(sampler, options)) ?? this.getDefaultSampler(options);
                 uid = this.uidOf(resource);
+                if (snapshotRefs) {
+                    const sRaw = sampler as unknown as {
+                        samplerInfo?: Readonly<SamplerInfo>;
+                        info?: Readonly<SamplerInfo>;
+                    } | null | undefined;
+                    const info = sRaw?.samplerInfo ?? sRaw?.info;
+                    snapshotRefs.push(
+                        sampler, info?.minFilter, info?.magFilter, info?.mipFilter,
+                        info?.addressU, info?.addressV, info?.addressW, info?.maxAnisotropy, info?.cmpFunc,
+                    );
+                }
             } else {
                 const tex = descriptorSet?.getTexture(binding);
-                const dimension = (slot.storageTexture ?? slot.texture)!.viewDimension!;
-                const role = slot.storageTexture ? 'storage' : 'sampled';
+                const dimension = slot.viewDimension!;
+                const role = slot.viewRole!;
                 resource = (tex && this.unwrapTextureView(tex, { role, dimension })) ?? this.getDefaultTextureView({
-                    dimension, sampleType: slot.texture?.sampleType, multisampled: slot.texture?.multisampled, storageFormat: slot.storageTexture?.format,
+                    dimension, sampleType: slot.sampleType, multisampled: slot.multisampled, storageFormat: slot.storageFormat,
                 });
                 uid = this.uidOf(resource);
+                if (snapshotRefs) {
+                    const rawTex = tex as unknown as NativeGfxTextureShape | null | undefined;
+                    const nativeTex = rawTex ? this.unwrapTexture(rawTex) : null;
+                    const vi = rawTex && (rawTex.isTextureView === true || !rawTex.info) ? rawTex.viewInfo : undefined;
+                    snapshotRefs.push(
+                        tex, nativeTex, vi?.format, vi?.baseLevel, vi?.levelCount,
+                        vi?.baseLayer, vi?.layerCount, vi?.type ?? vi?.textureType,
+                    );
+                }
             }
             entries.push({ binding, resource });
             uids.push(uid);
             key += `|${uid}`;
         }
-        const cached = this._bindGroups.get(key);
-        if (cached) {
-            cached.lastSerial = this._serial;
-            entries.length = 0;
-            uids.length = 0;
-            return cached.group;
+        let cacheEntry = this._bindGroups.get(key);
+        if (cacheEntry) {
+            cacheEntry.lastSerial = this._serial;
+        } else {
+            const group = this.device.createBindGroup({ layout, entries });
+            cacheEntry = { group, uids: uids.slice(), lastSerial: this._serial };
+            this._bindGroups.set(key, cacheEntry);
         }
-        const group = this.device.createBindGroup({ layout, entries });
-        this._bindGroups.set(key, { group, uids: uids.slice(), lastSerial: this._serial });
+        if (descriptorSet && snapshotRefs) {
+            const nextRec: FastBindGroupRecord = {
+                bgl: layout,
+                group: cacheEntry.group,
+                cacheEntry,
+                evictEpoch: this._evictEpoch,
+                dsVersion: dsVer ?? -1,
+                resEpoch,
+                refs: snapshotRefs,
+            };
+            const head = this._dsFastBindGroups.get(descriptorSet);
+            if (!head || head.bgl === layout) {
+                if (head?.extra) nextRec.extra = head.extra;
+                this._dsFastBindGroups.set(descriptorSet, nextRec);
+            } else {
+                head.extra ??= new Map();
+                head.extra.set(layout, nextRec);
+            }
+        }
         entries.length = 0;
         uids.length = 0;
-        return group;
+        return cacheEntry.group;
     }
 
     public onResourceEvict (uid: number): void {
-        for (const [key, entry] of this._bindGroups) if (entry.uids.includes(uid)) this._bindGroups.delete(key);
+        let evicted = false;
+        for (const [key, entry] of this._bindGroups) {
+            if (entry.uids.includes(uid)) {
+                this._bindGroups.delete(key);
+                evicted = true;
+            }
+        }
+        if (evicted) ++this._evictEpoch;
     }
 
     private _getOrCreateBGLFromSetData (
@@ -540,10 +823,45 @@ export class WebGPUSceneBridge
                 : this.device.createBindGroupLayout({ entries });
             this._bglCache.set(key, bgl);
             this._layoutEntries.set(bgl, entries);
+            const compiled: CompiledSlotMeta[] = new Array(entries.length);
             let dynCount = 0;
             for (let i = 0; i < entries.length; ++i) {
-                if (entries[i].buffer?.hasDynamicOffset) ++dynCount;
+                const slot = entries[i];
+                if (slot.buffer) {
+                    if (slot.buffer.hasDynamicOffset) ++dynCount;
+                    compiled[i] = {
+                        kind: 0,
+                        binding: slot.binding,
+                        gfxBinding: slot.binding,
+                        isUniform: slot.buffer.type === 'uniform',
+                    };
+                } else if (slot.sampler) {
+                    const comparison = slot.sampler.type === 'comparison';
+                    const nonFiltering = slot.sampler.type === 'non-filtering';
+                    compiled[i] = {
+                        kind: 1,
+                        binding: slot.binding,
+                        gfxBinding: this._samplerGfxBindings.get(slot) ?? slot.binding,
+                        isUniform: false,
+                        samplerOptions: comparison
+                            ? (nonFiltering ? SAMPLER_OPT_COMPARISON_NON_FILTERING : SAMPLER_OPT_COMPARISON)
+                            : (nonFiltering ? SAMPLER_OPT_NON_FILTERING : SAMPLER_OPT_DEFAULT),
+                    };
+                } else {
+                    compiled[i] = {
+                        kind: 2,
+                        binding: slot.binding,
+                        gfxBinding: slot.binding,
+                        isUniform: false,
+                        viewRole: slot.storageTexture ? 'storage' : 'sampled',
+                        viewDimension: (slot.storageTexture ?? slot.texture)!.viewDimension!,
+                        sampleType: slot.texture?.sampleType,
+                        multisampled: slot.texture?.multisampled,
+                        storageFormat: slot.storageTexture?.format,
+                    };
+                }
             }
+            this._compiledSlots.set(bgl, compiled);
             this._layoutDynamicCounts.set(bgl, dynCount);
         }
         return bgl;
@@ -641,9 +959,11 @@ export class WebGPUSceneBridge
     }
 
     private _resolveSamplerBindingType (sampleType: SampleType): GPUSamplerBindingType {
-        if (sampleType === SampleType.UNFILTERABLE_FLOAT
-            || sampleType === SampleType.SINT
-            || sampleType === SampleType.UINT) {
+        const gpuType = gfxSampleTypeToGPU(sampleType, false);
+        if (gpuType === 'depth') {
+            return 'comparison';
+        }
+        if (gpuType === 'unfilterable-float' || gpuType === 'sint' || gpuType === 'uint') {
             return 'non-filtering';
         }
         return 'filtering';
@@ -749,6 +1069,32 @@ export class WebGPUSceneBridge
             };
         }
         return !('gpuBuffer' in raw) && isGPUBufferLike(buf) ? { buffer: buf, offset: 0, size: buf.size } : null;
+    }
+
+    public unwrapBufferSliceInto (
+        buf: object | null | undefined,
+        out: { buffer: GPUBuffer | null; offset: number; size: number },
+    ): boolean {
+        if (!buf) {
+            out.buffer = null;
+            return false;
+        }
+        const raw = buf as NativeGfxBufferShape;
+        const inner = raw.gpuBuffer;
+        if (inner?.gpuBuffer) {
+            out.buffer = inner.gpuBuffer;
+            out.offset = inner.gpuOffset ?? 0;
+            out.size = inner.size ?? raw.size ?? inner.gpuBuffer.size ?? 0;
+            return true;
+        }
+        if (!('gpuBuffer' in raw) && isGPUBufferLike(buf)) {
+            out.buffer = buf;
+            out.offset = 0;
+            out.size = buf.size;
+            return true;
+        }
+        out.buffer = null;
+        return false;
     }
 
     public getOrCreateSampler (
@@ -1120,8 +1466,12 @@ export class WebGPUSceneBridge
         }
         this._bglCache.clear();
         this._layoutEntries.clear();
+        this._compiledSlots.clear();
         this._layoutDynamicCounts.clear();
         this._bindGroups.clear();
+        this._dsFastBindGroups = new WeakMap();
+        ++this._evictEpoch;
+        this._programLayoutCache.clear();
         this._emptyBindGroup = null;
         this._standaloneViews?.release();
         this._standaloneViews = null;

@@ -99,6 +99,7 @@ export interface WebGPURenderPipelineEntry {
     readonly stencilRef: number;
     readonly hasDepthStencil: boolean;
     readonly topology: GPUPrimitiveTopology;
+    readonly _backing?: { lastSerial: number };
 }
 
 export interface WebGPUComputePipelineEntry {
@@ -161,6 +162,10 @@ export class WebGPUPipelineCache {
 
     public beginFrame (serial: number): void {
         this._serial = serial;
+    }
+
+    public get serial (): number {
+        return this._serial;
     }
 
     public getOrCreateRenderPipeline (
@@ -444,6 +449,9 @@ export class WebGPUPipelineCache {
 
     private _store<T> (cache: PipelineBuckets<T>, hash: number, value: T, boundUIDs: readonly number[]): void {
         const entry: PipelineEntry<T> = { value, sig: this._sig.slice(0, this._sigLen), boundUIDs, lastSerial: this._serial };
+        if (value && typeof value === 'object') {
+            (value as { _backing?: { lastSerial: number } })._backing = entry;
+        }
         const bucket = cache.get(hash);
         if (bucket) bucket.push(entry);
         else cache.set(hash, [entry]);
