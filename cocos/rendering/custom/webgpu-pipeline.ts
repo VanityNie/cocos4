@@ -65,9 +65,13 @@ import {
 import type { CopyPair, MovePair, UploadPair } from './types';
 import { Compiler } from './compiler';
 import { Executor } from './executor';
+import { LightResource } from './scene-culling';
+import { WebGPUSceneCulling } from './webgpu-scene-culling';
+import { batchParticleDraws } from '../particle-instance-stream';
 import { buildReflectionProbePass, genHashValue, resetPassMGState, rpMergeInfos } from './define';
 import { createGfxDescriptorSetsAndPipelines } from './layout-graph-utils';
-import { WebSetter, setTextureUBOView } from './web-pipeline-types';
+import { RenderInstancingQueue, WebSetter, setTextureUBOView } from './web-pipeline-types';
+import { WebGPUExecutor } from './webgpu-executor';
 import { WebGPUFramePool } from './webgpu-pipeline-builders';
 import type { WebGPURenderPassBuilder } from './webgpu-pipeline-builders';
 
@@ -171,6 +175,9 @@ export class WebGPUPipeline extends WebSetter implements Pipeline {
     private _inFrame = false;
     private _compiler: Compiler | null = null;
     private _executor: Executor | null = null;
+    private _webgpuExecutor: WebGPUExecutor | null = null;
+    private _culling: WebGPUSceneCulling | null = null;
+    private _lightResource: LightResource | null = null;
     private _width = 0;
     private _height = 0;
     private _constantMacros = '';
@@ -242,6 +249,9 @@ export class WebGPUPipeline extends WebSetter implements Pipeline {
     }
 
     public get enableCpuLightCulling (): boolean {
+        if (this._culling) {
+            return this._culling.enableLightCulling;
+        }
         if (!this._executor) {
             return this._enableCpuLightCulling;
         }
@@ -250,6 +260,9 @@ export class WebGPUPipeline extends WebSetter implements Pipeline {
 
     public set enableCpuLightCulling (enable: boolean) {
         this._enableCpuLightCulling = enable;
+        if (this._culling) {
+            this._culling.enableLightCulling = enable;
+        }
         if (this._executor) {
             this._executor._context.culling.enableLightCulling = enable;
         }
@@ -353,6 +366,12 @@ export class WebGPUPipeline extends WebSetter implements Pipeline {
         this._flushPendingRemovals();
         this._executor?.release();
         this._executor = null;
+        this._webgpuExecutor?.release();
+        this._webgpuExecutor = null;
+        this._culling?.clear();
+        this._culling = null;
+        this._lightResource?.clear();
+        this._lightResource = null;
         this._compiler = null;
         this._copyPassMat.destroy();
         this.renderGraph.clear();
@@ -397,7 +416,85 @@ export class WebGPUPipeline extends WebSetter implements Pipeline {
         this.compile();
     }
 
+    private _useLegacyExecutor (): boolean {
+        const g = globalThis as { __COCOS_WEBGPU_LEGACY_EXECUTOR__?: boolean; location?: { search?: string } };
+        if (g.__COCOS_WEBGPU_LEGACY_EXECUTOR__ !== undefined) {
+            return !!g.__COCOS_WEBGPU_LEGACY_EXECUTOR__;
+        }
+        const search = g.location?.search;
+        return typeof search === 'string' && search.includes('webgpuLegacy=1');
+    }
+
+    private _uploadInstancingQueueNative (instancingQueue: RenderInstancingQueue, executor: WebGPUExecutor): void {
+        const { bridge, recorder } = executor;
+        const buffers = instancingQueue.instanceBuffers;
+        for (let i = 0; i < buffers.length; ++i) {
+            const buf = buffers[i];
+            if (!buf.hasPendingModels) {
+                continue;
+            }
+            for (let j = 0; j < buf.instances.length; ++j) {
+                const inst = buf.instances[j];
+                if (!inst.count) {
+                    continue;
+                }
+                inst.ia.instanceCount = inst.count;
+                const slice = bridge.unwrapBufferSlice(inst.vb);
+                if (!slice) {
+                    continue;
+                }
+                const byteLength = Math.min(inst.data.byteLength, (inst.count * inst.stride + 3) & ~3);
+                const view = byteLength < inst.data.byteLength
+                    ? new Uint8Array(inst.data.buffer, inst.data.byteOffset, byteLength)
+                    : inst.data;
+                recorder.uploadBuffer(slice.buffer, view, slice.offset);
+            }
+        }
+    }
+
+    private _prepareNativeScene (rg: RenderGraph): void {
+        const culling = this._culling!;
+        const lightResource = this._lightResource!;
+        const executor = this._webgpuExecutor!;
+        const reused = culling.prepareFrame(rg, this.layoutGraph, this.pipelineSceneData);
+        if (reused) {
+            return;
+        }
+        lightResource.clear();
+        lightResource.buildLights(culling, this.pipelineSceneData.isHDR, this.pipelineSceneData.shadows);
+        const lightUpload = lightResource as unknown as {
+            lightBuffer: import('../../gfx').Buffer | null;
+            cpuBuffer: Float32Array;
+            elementSize: number;
+            lights: readonly unknown[];
+        };
+        if (lightUpload.lightBuffer && lightUpload.lights.length > 0) {
+            const slice = executor.bridge.unwrapBufferSlice(lightUpload.lightBuffer);
+            if (slice) {
+                const byteLength = Math.min(
+                    lightUpload.cpuBuffer.byteLength,
+                    lightUpload.elementSize * lightUpload.lights.length,
+                );
+                const view = new Uint8Array(
+                    lightUpload.cpuBuffer.buffer,
+                    lightUpload.cpuBuffer.byteOffset,
+                    byteLength,
+                );
+                executor.recorder.uploadBuffer(slice.buffer, view, slice.offset);
+            }
+        }
+        lightResource.tryUpdateRenderSceneLocalDescriptorSet(culling);
+        for (let queueID = 0; queueID < culling.numRenderQueues; ++queueID) {
+            const queue = culling.renderQueues[queueID];
+            this._uploadInstancingQueueNative(queue.opaqueInstancingQueue, executor);
+            this._uploadInstancingQueueNative(queue.transparentInstancingQueue, executor);
+        }
+    }
+
     public compile (): void {
+        if (!this._useLegacyExecutor()) {
+            return;
+        }
         resetPassMGState();
         if (DEBUG) {
             if (!this._compiler) {
@@ -437,19 +534,44 @@ export class WebGPUPipeline extends WebSetter implements Pipeline {
     }
 
     public execute (): void {
-        if (!this._executor) {
-            this._executor = new Executor(
-                this,
-                this.device,
-                this.resourceGraph,
-                this.layoutGraph,
-                this._width,
-                this._height,
-            );
-            this._executor._context.culling.enableLightCulling = this._enableCpuLightCulling;
+        if (this._useLegacyExecutor()) {
+            if (!this._executor) {
+                this._executor = new Executor(
+                    this,
+                    this.device,
+                    this.resourceGraph,
+                    this.layoutGraph,
+                    this._width,
+                    this._height,
+                );
+                this._executor._context.culling.enableLightCulling = this._enableCpuLightCulling;
+            }
+            this._executor.resize(this._width, this._height);
+            this._executor.execute(this.renderGraph);
+            return;
         }
-        this._executor.resize(this._width, this._height);
-        this._executor.execute(this.renderGraph);
+        if (!this._webgpuExecutor) {
+            const culling = this._culling = new WebGPUSceneCulling();
+            culling.enableLightCulling = this._enableCpuLightCulling;
+            this._lightResource = new LightResource();
+            this._webgpuExecutor = new WebGPUExecutor({
+                resourceGraph: this.resourceGraph,
+                layoutGraph: this.layoutGraph,
+                gfxDevice: this.device,
+                width: this._width,
+                height: this._height,
+                globalRenderData: this.renderGraph.globalRenderData,
+                particleBatcher: batchParticleDraws,
+                beforePrepare: (rg) => this._prepareNativeScene(rg),
+                resolveRenderQueue: (sceneVertID) => {
+                    const query = culling.renderQueueQueryIndex.get(sceneVertID);
+                    return query ? culling.renderQueues[query.renderQueueTarget] : null;
+                },
+                profilerProvider: () => this.profiler,
+            });
+        }
+        this._webgpuExecutor.resize(this._width, this._height);
+        this._webgpuExecutor.execute(this.renderGraph);
     }
 
     public endFrame (): void {
@@ -974,6 +1096,7 @@ export class WebGPUPipeline extends WebSetter implements Pipeline {
         }
         if (previous && (previous !== texture || descChanged)) {
             (this._executor as ExternalTextureInvalidator | null)?.invalidateExternalTexture?.(name, previous);
+            this._webgpuExecutor?.invalidateExternalTexture(name, previous);
         }
     }
 
@@ -1007,6 +1130,7 @@ export class WebGPUPipeline extends WebSetter implements Pipeline {
         const texture = persistent.texture;
         if (texture) {
             (this._executor as ExternalTextureInvalidator | null)?.invalidateExternalTexture?.(name, texture);
+            this._webgpuExecutor?.invalidateExternalTexture(name, texture);
             persistent.texture = null;
         }
         graph.getTraits(resID).residency = ResourceResidency.MANAGED;
