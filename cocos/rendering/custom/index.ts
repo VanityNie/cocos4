@@ -53,7 +53,9 @@ export const programLib: ProgramLibrary = new WebProgramLibrary(defaultLayoutGra
 export function createCustomPipeline (): BasicPipeline {
     const layoutGraph = defaultLayoutGraph;
 
-    const ppl = deviceManager.gfxDevice.gfxAPI === API.WEBGPU
+    const useLegacyWebGPU = typeof location !== 'undefined'
+        && new URLSearchParams(location.search).get('webgpuLegacy') === '1';
+    const ppl = deviceManager.gfxDevice.gfxAPI === API.WEBGPU && !useLegacyWebGPU
         ? new WebGPUPipeline(layoutGraph)
         : new WebPipeline(layoutGraph);
     const pplName = macro.CUSTOM_PIPELINE_NAME;
