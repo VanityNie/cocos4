@@ -54,7 +54,7 @@ import type {
 } from './pipeline';
 import { PipelineCapabilities, PipelineType } from './pipeline';
 import {
-    ManagedBuffer, ManagedResource, PersistentBuffer, PersistentTexture, RasterPass,
+    ManagedBuffer, ManagedResource, PersistentBuffer, PersistentTexture,
     RenderData, RenderGraph, RenderGraphValue, RenderSwapchain, ResourceDesc, ResourceGraph,
     ResourceGraphValue, ResourceStates, ResourceTraits,
 } from './render-graph';
@@ -63,11 +63,10 @@ import {
     ResourceFlags, ResourceResidency, SceneFlags, UpdateFrequency,
 } from './types';
 import type { CopyPair, MovePair, UploadPair } from './types';
-import { Compiler } from './compiler';
-import { Executor } from './executor';
-import { buildReflectionProbePass, genHashValue, resetPassMGState, rpMergeInfos } from './define';
+import { buildReflectionProbePass } from './define';
 import { createGfxDescriptorSetsAndPipelines } from './layout-graph-utils';
 import { WebSetter, setTextureUBOView } from './web-pipeline-types';
+import { WebGPUExecutor } from './webgpu-executor';
 import { WebGPUFramePool } from './webgpu-pipeline-builders';
 import type { WebGPURenderPassBuilder } from './webgpu-pipeline-builders';
 
@@ -145,10 +144,6 @@ function describeExternalTexture (desc: ResourceDesc, texture: Texture): boolean
     return true;
 }
 
-interface ExternalTextureInvalidator {
-    invalidateExternalTexture? (name: string, texture: Texture): void;
-}
-
 /**
  * Concrete WebGPU custom render pipeline.
  * Owns logical graphs (`renderGraph`, `resourceGraph`, `layoutGraph`) and instance-scoped `framePool`.
@@ -169,8 +164,7 @@ export class WebGPUPipeline extends WebSetter implements Pipeline {
     public descriptorSet!: DescriptorSet;
 
     private _inFrame = false;
-    private _compiler: Compiler | null = null;
-    private _executor: Executor | null = null;
+    private _nativeExecutor: WebGPUExecutor | null = null;
     private _width = 0;
     private _height = 0;
     private _constantMacros = '';
@@ -242,17 +236,12 @@ export class WebGPUPipeline extends WebSetter implements Pipeline {
     }
 
     public get enableCpuLightCulling (): boolean {
-        if (!this._executor) {
-            return this._enableCpuLightCulling;
-        }
-        return this._executor._context.culling.enableLightCulling;
+        return this._nativeExecutor ? this._nativeExecutor.culling.enableLightCulling : this._enableCpuLightCulling;
     }
 
     public set enableCpuLightCulling (enable: boolean) {
         this._enableCpuLightCulling = enable;
-        if (this._executor) {
-            this._executor._context.culling.enableLightCulling = enable;
-        }
+        if (this._nativeExecutor) this._nativeExecutor.culling.enableLightCulling = enable;
     }
 
     public setCustomPipelineName (name: string): void {
@@ -351,9 +340,8 @@ export class WebGPUPipeline extends WebSetter implements Pipeline {
     public destroy (): boolean {
         this._inFrame = false;
         this._flushPendingRemovals();
-        this._executor?.release();
-        this._executor = null;
-        this._compiler = null;
+        this._nativeExecutor?.destroy();
+        this._nativeExecutor = null;
         this._copyPassMat.destroy();
         this.renderGraph.clear();
         this.resourceGraph.clear();
@@ -398,58 +386,15 @@ export class WebGPUPipeline extends WebSetter implements Pipeline {
     }
 
     public compile (): void {
-        resetPassMGState();
-        if (DEBUG) {
-            if (!this._compiler) {
-                this._compiler = new Compiler(this, this.renderGraph, this.resourceGraph, this.layoutGraph);
-            }
-            this._compiler.compile(this.renderGraph);
-        }
-        let prevRasterPass: RasterPass | null = null;
-        let hasInterveningPass = false;
-        const rg = this.renderGraph;
-        for (const v of rg.v()) {
-            if (rg.getParent(v) !== rg.N) {
-                continue;
-            }
-            if (DEBUG && !rg.getValid(v)) {
-                continue;
-            }
-            if (!rg.h(RenderGraphValue.RasterPass, v)) {
-                if (prevRasterPass !== null) {
-                    hasInterveningPass = true;
-                }
-                continue;
-            }
-            const pass = rg.value(RenderGraphValue.RasterPass, v);
-            genHashValue(pass);
-            if (hasInterveningPass && prevRasterPass !== null) {
-                const prevInfo = rpMergeInfos.get(prevRasterPass);
-                const currInfo = rpMergeInfos.get(pass);
-                if (prevInfo && currInfo && !currInfo.needBeginRP) {
-                    prevInfo.needEndRP = true;
-                    currInfo.needBeginRP = true;
-                }
-            }
-            prevRasterPass = pass;
-            hasInterveningPass = false;
-        }
+        // Compilation is performed linearly inside WebGPUExecutor.execute().
     }
 
     public execute (): void {
-        if (!this._executor) {
-            this._executor = new Executor(
-                this,
-                this.device,
-                this.resourceGraph,
-                this.layoutGraph,
-                this._width,
-                this._height,
-            );
-            this._executor._context.culling.enableLightCulling = this._enableCpuLightCulling;
+        if (!this._nativeExecutor) {
+            this._nativeExecutor = new WebGPUExecutor(this);
+            this._nativeExecutor.culling.enableLightCulling = this._enableCpuLightCulling;
         }
-        this._executor.resize(this._width, this._height);
-        this._executor.execute(this.renderGraph);
+        this._nativeExecutor.execute(this.renderGraph);
     }
 
     public endFrame (): void {
@@ -973,8 +918,12 @@ export class WebGPUPipeline extends WebSetter implements Pipeline {
             ++graph.version;
         }
         if (previous && (previous !== texture || descChanged)) {
-            (this._executor as ExternalTextureInvalidator | null)?.invalidateExternalTexture?.(name, previous);
+            this.invalidateExternalTexture(name, previous);
         }
+    }
+
+    public invalidateExternalTexture (name: string, texture: Texture): void {
+        this._nativeExecutor?.invalidateExternalTexture(name, texture);
     }
 
     /**
@@ -1006,7 +955,7 @@ export class WebGPUPipeline extends WebSetter implements Pipeline {
         const persistent = graph.value(ResourceGraphValue.PersistentTexture, resID);
         const texture = persistent.texture;
         if (texture) {
-            (this._executor as ExternalTextureInvalidator | null)?.invalidateExternalTexture?.(name, texture);
+            this.invalidateExternalTexture(name, texture);
             persistent.texture = null;
         }
         graph.getTraits(resID).residency = ResourceResidency.MANAGED;
