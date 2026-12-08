@@ -383,6 +383,35 @@ export function gfxSampleTypeToGPU (sampleType: SampleType, multisampled = false
     }
 }
 
+export interface WebGPUTextureSampling {
+    readonly format?: GPUTextureFormat;
+    readonly comparison?: boolean;
+}
+
+// 按 descriptorID 指定格式与比较采样，BindGroup 与 PSO 使用同一份数据。
+export type WebGPUTextureSamplingOverrides = ReadonlyMap<number, WebGPUTextureSampling>;
+
+export function textureSamplingOverridesKey (overrides?: WebGPUTextureSamplingOverrides): string {
+    return overrides?.size
+        ? Array.from(overrides.entries()).sort((a, b) => a[0] - b[0]).map(([id, { format, comparison }]) => `${id}=${format ?? ''}:${comparison === true}`).join('|')
+        : '';
+}
+
+export function resolveTextureSampling (
+    gfxSampleType: SampleType,
+    textureFormat: GPUTextureFormat | null | undefined,
+    float32Filterable: boolean,
+    isComparison = false,
+    multisampled = false,
+): { sampleType: GPUTextureSampleType; samplerType: GPUSamplerBindingType } {
+    if (isComparison) return { sampleType: 'depth', samplerType: 'comparison' };
+    if (textureFormat === 'stencil8') return { sampleType: 'uint', samplerType: 'non-filtering' };
+    if (textureFormat && isDepthStencilFormat(textureFormat)) return { sampleType: 'depth', samplerType: 'non-filtering' };
+    const sampleType = textureFormat && isUnfilterableFloatFormat(textureFormat, float32Filterable)
+        ? 'unfilterable-float' : gfxSampleTypeToGPU(gfxSampleType, multisampled);
+    return { sampleType, samplerType: sampleType === 'float' ? 'filtering' : 'non-filtering' };
+}
+
 export function gfxMemoryAccessToStorageTextureAccess (access: MemoryAccessBit): GPUStorageTextureAccess {
     if (access === MemoryAccessBit.READ_WRITE) return 'read-write';
     if (access === MemoryAccessBit.READ_ONLY) return 'read-only';

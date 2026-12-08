@@ -22,10 +22,12 @@
  THE SOFTWARE.
 */
 
+import type { WebGPUCapabilities } from './webgpu-capabilities';
 import type { WebGPURenderTargetSignature } from './webgpu-pipeline-cache';
 
 export interface IWebGPUResourceHost {
     readonly device: GPUDevice;
+    readonly capabilities?: WebGPUCapabilities;
     uidOf (obj: object): number;
 }
 
@@ -114,9 +116,13 @@ const DEFAULT_MAX_IDLE_BYTES = 64 * 1024 * 1024;
 type Resource = GPUTexture | GPUBuffer;
 type IdleCount = 'idleTextures' | 'idleBuffers';
 
-interface ManagedEntry<T extends Resource> {
-    readonly key: string;
+interface NamedResource<T extends Resource> {
     readonly resource: T;
+    logicalByteSize?: number;
+}
+
+interface ManagedEntry<T extends Resource> extends NamedResource<T> {
+    readonly key: string;
 }
 
 interface PoolEntry<T extends Resource> extends ManagedEntry<T> {
@@ -130,7 +136,7 @@ interface PoolEntry<T extends Resource> extends ManagedEntry<T> {
 }
 
 interface ResourceStore<T extends Resource> {
-    readonly frame: Map<string, T>;
+    readonly frame: Map<string, NamedResource<T>>;
     readonly external: Set<T>;
     readonly persistent: Map<string, ManagedEntry<T>>;
     readonly buckets: Map<string, PoolEntry<T>[]>;
@@ -139,7 +145,7 @@ interface ResourceStore<T extends Resource> {
     readonly idleCount: IdleCount;
 }
 
-type TextureViewEntry = GPUTextureViewDescriptor & { view: GPUTextureView };
+type TextureViewEntry = GPUTextureViewDescriptor & { view: GPUTextureView; lastUsedSerial: number };
 
 function resourceStore<T extends Resource> (idleCount: IdleCount, notifyEviction: (resource: T) => void): ResourceStore<T> {
     return {
@@ -197,7 +203,7 @@ function isCombinedDepthStencil (format: GPUTextureFormat): boolean {
 }
 
 function selectStoreOp (op: GPUStoreOp, lastUse: boolean | undefined): GPUStoreOp {
-    return lastUse && op === 'store' ? 'discard' : op;
+    return lastUse === true && op === 'store' ? 'discard' : op;
 }
 
 function isOlder (a: PoolEntry<Resource>, b: PoolEntry<Resource>): boolean {
@@ -218,6 +224,7 @@ export class WebGPUResourceTable {
     private readonly _buffers = resourceStore<GPUBuffer>('idleBuffers', (buffer) => this.onBufferEvict?.(buffer, this._host.uidOf(buffer)));
     private readonly _leased: PoolEntry<Resource>[] = [];
     private readonly _idle = new Set<PoolEntry<Resource>>();
+    private readonly _ownedTextures = new WeakSet<GPUTexture>();
     private readonly _textureViews = new Map<number, { texture: GPUTexture; views: TextureViewEntry[] }>();
     private readonly _colorSlots: GPURenderPassColorAttachment[] = [];
     private readonly _colorAttachments: GPURenderPassColorAttachment[] = [];
@@ -248,13 +255,13 @@ export class WebGPUResourceTable {
 
     public importTexture (name: string, texture: GPUTexture): GPUTexture {
         this._textures.external.add(texture);
-        this._textures.frame.set(name, texture);
+        this._textures.frame.set(name, { resource: texture });
         return texture;
     }
 
     public importBuffer (name: string, buffer: GPUBuffer): GPUBuffer {
         this._buffers.external.add(buffer);
-        this._buffers.frame.set(name, buffer);
+        this._buffers.frame.set(name, { resource: buffer, logicalByteSize: buffer.size });
         return buffer;
     }
 
@@ -280,10 +287,13 @@ export class WebGPUResourceTable {
         const size = Math.max(4, desc.size);
         const key = `${desc.usage}:${size}`;
         const prev = this._buffers.persistent.get(name);
-        if (prev?.key === key) return prev.resource;
+        if (prev?.key === key) {
+            prev.logicalByteSize = desc.size;
+            return prev.resource;
+        }
         this.removePersistentBuffer(name);
         const resource = this._createBuffer(desc, size);
-        this._buffers.persistent.set(name, { key, resource });
+        this._buffers.persistent.set(name, { key, resource, logicalByteSize: desc.size });
         return resource;
     }
 
@@ -312,7 +322,7 @@ export class WebGPUResourceTable {
 
     public acquireTransientBuffer (name: string, desc: WebGPUBufferDesc, firstUse: number, lastUse: number): GPUBuffer {
         const store = this._buffers;
-        const maxBufferSize = this._host.device.limits?.maxBufferSize;
+        const maxBufferSize = (this._host.capabilities ?? this._host.device.limits)?.maxBufferSize;
         let size = 2 ** Math.ceil(Math.log2(Math.max(MIN_BUFFER_BUCKET_BYTES, desc.size)));
         if (maxBufferSize !== undefined && desc.size <= maxBufferSize) size = Math.min(size, maxBufferSize);
         const key = `${desc.usage}:${size}`;
@@ -321,15 +331,19 @@ export class WebGPUResourceTable {
         let entry = this._findAvailable(store, key, prev, start);
         if (entry) ++this.stats.buffersAliased;
         else entry = this._addPooled(store, key, this._createBuffer(desc, size), size);
-        return this._lease(store, name, entry, prev, Math.max(start, lastUse));
+        return this._lease(store, name, entry, prev, Math.max(start, lastUse), desc.size);
     }
 
     public getTexture (name: string): GPUTexture | null {
-        return this._textures.frame.get(name) ?? this._textures.persistent.get(name)?.resource ?? null;
+        return (this._textures.frame.get(name) ?? this._textures.persistent.get(name))?.resource ?? null;
     }
 
     public getBuffer (name: string): GPUBuffer | null {
-        return this._buffers.frame.get(name) ?? this._buffers.persistent.get(name)?.resource ?? null;
+        return (this._buffers.frame.get(name) ?? this._buffers.persistent.get(name))?.resource ?? null;
+    }
+
+    public getBufferLogicalSize (name: string): number | null {
+        return (this._buffers.frame.get(name) ?? this._buffers.persistent.get(name))?.logicalByteSize ?? null;
     }
 
     public getTextureView (texture: GPUTexture, options?: WebGPUTextureViewOptions): GPUTextureView {
@@ -426,6 +440,16 @@ export class WebGPUResourceTable {
     public endFrameSweep (maxIdleFrames = 20, maxIdleEntries = 16, maxIdleBytes = DEFAULT_MAX_IDLE_BYTES): void {
         this.resetFrameLeases();
         this._clearFrameNames();
+        for (const [uid, { texture, views }] of this._textureViews) {
+            if (this._ownedTextures.has(texture)) continue;
+            for (let i = views.length - 1; i >= 0; --i) {
+                const { view, lastUsedSerial } = views[i];
+                if (this._serial - lastUsedSerial <= maxIdleFrames) continue;
+                views.splice(i, 1);
+                this.onViewEvict?.(view, this._host.uidOf(view));
+            }
+            if (!views.length) this._textureViews.delete(uid);
+        }
         const stats = this.stats;
         for (const entry of this._idle) {
             if (this._serial - entry.lastSerial > maxIdleFrames) {
@@ -435,7 +459,7 @@ export class WebGPUResourceTable {
         }
 
         if (this._idle.size <= maxIdleEntries && stats.estimatedIdleBytes <= maxIdleBytes) return;
-        const oldestFirst = [...this._idle].sort((a, b) => a.lastSerial - b.lastSerial || a.lastAccess - b.lastAccess);
+        const oldestFirst = Array.from(this._idle).sort((a, b) => a.lastSerial - b.lastSerial || a.lastAccess - b.lastAccess);
         for (const entry of oldestFirst) {
             entry.evict();
             ++stats.budgetEvictions;
@@ -479,6 +503,7 @@ export class WebGPUResourceTable {
             viewFormats: desc.viewFormats,
             label: desc.label,
         });
+        this._ownedTextures.add(texture);
         ++this.stats.texturesCreated;
         return texture;
     }
@@ -490,7 +515,7 @@ export class WebGPUResourceTable {
     }
 
     private _invalidateExternal<T extends Resource> (store: ResourceStore<T>, resource: T): void {
-        for (const [name, value] of store.frame) if (value === resource) store.frame.delete(name);
+        for (const [name, value] of store.frame) if (value.resource === resource) store.frame.delete(name);
         store.external.delete(resource);
         store.notifyEviction(resource);
     }
@@ -530,7 +555,7 @@ export class WebGPUResourceTable {
                 if (!entries.length) store.buckets.delete(key);
                 for (const name of entry.names) {
                     store.lastAssigned.delete(name);
-                    if (store.frame.get(name) === resource) store.frame.delete(name);
+                    if (store.frame.get(name)?.resource === resource) store.frame.delete(name);
                 }
                 store.notifyEviction(resource);
                 resource.destroy();
@@ -542,6 +567,7 @@ export class WebGPUResourceTable {
 
     private _lease<T extends Resource> (
         store: ResourceStore<T>, name: string, entry: PoolEntry<T>, prev: PoolEntry<T> | undefined, lastUse: number,
+        logicalByteSize?: number,
     ): T {
         if (entry.frameLastUse === -1) {
             this._takeIdle(entry);
@@ -555,7 +581,7 @@ export class WebGPUResourceTable {
             entry.names.add(name);
             store.lastAssigned.set(name, entry);
         }
-        store.frame.set(name, entry.resource);
+        store.frame.set(name, { resource: entry.resource, logicalByteSize });
         return entry.resource;
     }
 
@@ -586,11 +612,14 @@ export class WebGPUResourceTable {
         for (const entry of cache.views) {
             if (entry.format === format && entry.dimension === dimension && entry.aspect === aspect
                 && entry.baseMipLevel === baseMipLevel && entry.mipLevelCount === mipLevelCount
-                && entry.baseArrayLayer === baseArrayLayer && entry.arrayLayerCount === arrayLayerCount) return entry.view;
+                && entry.baseArrayLayer === baseArrayLayer && entry.arrayLayerCount === arrayLayerCount) {
+                entry.lastUsedSerial = this._serial;
+                return entry.view;
+            }
         }
         const key = { format, dimension, aspect, baseMipLevel, mipLevelCount, baseArrayLayer, arrayLayerCount };
         const view = texture.createView(key);
-        cache.views.push({ ...key, view });
+        cache.views.push({ ...key, view, lastUsedSerial: this._serial });
         return view;
     }
 

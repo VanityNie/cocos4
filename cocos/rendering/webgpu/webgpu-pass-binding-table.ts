@@ -30,8 +30,11 @@ import type { LayoutGraphData } from '../custom/layout-graph';
 import { DEFAULT_UNIFORM_COUNTS } from '../custom/layout-graph-utils';
 import type { ComputeView, RenderData } from '../custom/render-graph';
 import type { UpdateFrequency } from '../custom/types';
+import { createWebGPUCapabilities } from './webgpu-capabilities';
+import type { WebGPUCapabilities } from './webgpu-capabilities';
 import type { WebGPUTextureViewOptions } from './webgpu-resource-table';
-import { gfxFormatToGPUTextureFormat, gfxSampleTypeToGPU, gfxViewDimensionToGPU } from './webgpu-format-utils';
+import { gfxFormatToGPUTextureFormat, gfxViewDimensionToGPU, resolveTextureSampling, textureSamplingOverridesKey } from './webgpu-format-utils';
+import type { WebGPUTextureSamplingOverrides } from './webgpu-format-utils';
 
 export const DEFAULT_PASS_BINDING_IDLE_FRAMES = 20;
 export const DEFAULT_SAMPLER_BINDING_OFFSET = 16;
@@ -59,8 +62,13 @@ export interface WebGPUDefaultTextureOptions {
 
 export interface IWebGPUBindingHost {
     readonly device: GPUDevice;
+    readonly capabilities?: WebGPUCapabilities;
     uidOf (obj: object): number;
-    getBindGroupLayout (layoutID: number, frequency: UpdateFrequency, overrides?: ReadonlyMap<number, GPUTextureFormat>): GPUBindGroupLayout | null;
+    getBindGroupLayout (
+        layoutID: number, frequency: UpdateFrequency, overrides?: ReadonlyMap<number, GPUTextureFormat>,
+        samplingOverrides?: WebGPUTextureSamplingOverrides,
+    ): GPUBindGroupLayout | null;
+    resolveSampledTextureFormat? (format: Format, descriptorID: number): GPUTextureFormat | null;
     resolveStorageImageFormat? (format: Format, binding: number, descriptorID: number, overrides?: ReadonlyMap<number, GPUTextureFormat>): GPUTextureFormat;
     getTextureViewByName (name: string, options?: WebGPUTextureViewOptions): GPUTextureView | null;
     getBufferByName (name: string): WebGPUBufferSlice | null;
@@ -337,10 +345,11 @@ class WebGPUUniformRing {
 
     constructor (
         private readonly _host: IWebGPUBindingHost,
+        capabilities: WebGPUCapabilities,
         private readonly _initialCapacity = DEFAULT_RING_CHUNK_BYTES,
     ) {
-        this._align = Math.max(16, this._host.device.limits.minUniformBufferOffsetAlignment || 256);
-        this._maxChunkBytes = this._host.device.limits.maxBufferSize || 268435456;
+        this._align = Math.max(16, capabilities.minUniformBufferOffsetAlignment);
+        this._maxChunkBytes = capabilities.maxBufferSize;
     }
 
     public beginFrame (): void {
@@ -454,6 +463,7 @@ export class WebGPUPassBindingTable {
     private readonly _overrideSchemas = new Map<string, PassLayoutSchema | null>();
     private readonly _staticSlots = new Map<number, Map<string, StaticUniformSlot>>();
     private readonly _dirtyStaticBlocks: StaticUniformBlock[] = [];
+    private readonly _capabilities: WebGPUCapabilities;
     private readonly _ring: WebGPUUniformRing;
     private readonly _cache = new Map<number, BindGroupEntry[]>();
 
@@ -486,7 +496,8 @@ export class WebGPUPassBindingTable {
         private readonly _layoutGraph: LayoutGraphData,
         private readonly _samplerBindingOffset = DEFAULT_SAMPLER_BINDING_OFFSET,
     ) {
-        this._ring = new WebGPUUniformRing(this._host);
+        this._capabilities = _host.capabilities ?? createWebGPUCapabilities(_host.device);
+        this._ring = new WebGPUUniformRing(_host, this._capabilities);
     }
 
     public beginFrame (serial: number): void {
@@ -503,8 +514,9 @@ export class WebGPUPassBindingTable {
         computeViews?: ReadonlyMap<string, readonly ComputeView[]> | null,
         passDataCount = Math.min(dataChain.length, 2),
         storageFormatOverrides?: ReadonlyMap<number, GPUTextureFormat>,
+        samplingOverrides?: WebGPUTextureSamplingOverrides,
     ): WebGPUPassBindResult | null {
-        const schema = this._getOrCompileSchema(layoutID, frequency, storageFormatOverrides);
+        const schema = this._getOrCompileSchema(layoutID, frequency, storageFormatOverrides, samplingOverrides);
         if (!schema) return null;
         if (this._sig.length < schema.slotSigLen) this._sig = new Int32Array(schema.slotSigLen);
         const dynUboCount = schema.dynamicUboCount;
@@ -602,16 +614,18 @@ export class WebGPUPassBindingTable {
 
     private _getOrCompileSchema (
         layoutID: number, frequency: UpdateFrequency, overrides?: ReadonlyMap<number, GPUTextureFormat>,
+        samplingOverrides?: WebGPUTextureSamplingOverrides,
     ): PassLayoutSchema | null {
         if (layoutID === 0xFFFFFFFF) return null;
-        const hasOverrides = !!overrides && overrides.size > 0;
+        const hasOverrides = !!(overrides?.size || samplingOverrides?.size);
         const fastKey = (layoutID << 2) | frequency;
         let overrideKey = '';
         if (!hasOverrides) {
             const cached = this._schemas.get(fastKey);
             if (cached !== undefined) return cached;
         } else {
-            overrideKey = `${fastKey}:${[...overrides].sort((a, b) => a[0] - b[0]).join('|')}`;
+            const storageKey = overrides?.size ? Array.from(overrides.entries()).sort((a, b) => a[0] - b[0]).join('|') : '';
+            overrideKey = `${fastKey}:${storageKey};${textureSamplingOverridesKey(samplingOverrides)}`;
             const cached = this._overrideSchemas.get(overrideKey);
             if (cached !== undefined) return cached;
         }
@@ -622,7 +636,7 @@ export class WebGPUPassBindingTable {
             else this._schemas.set(fastKey, null);
             return null;
         }
-        const bgl = this._host.getBindGroupLayout(layoutID, frequency, overrides);
+        const bgl = this._host.getBindGroupLayout(layoutID, frequency, overrides, samplingOverrides);
         if (!bgl) return null;
 
         const { descriptorBlocks, bindingMap, uniformBlocks } = setData.descriptorSetLayoutData;
@@ -649,15 +663,18 @@ export class WebGPUPassBindingTable {
                 } else {
                     const kind = getResourceBindingKind(block.type);
                     const viewDimension = gfxViewDimensionToGPU(block.viewDimension);
-                    const multisampled = block.viewDimension === ViewDimension.TEX2DMS
-                        || block.viewDimension === ViewDimension.TEX2DMS_ARRAY;
-                    const sampleType = gfxSampleTypeToGPU(block.sampleType ?? SampleType.FLOAT, multisampled);
+                    const multisampled = kind !== WebGPUBindingKind.SAMPLER && (block.viewDimension === ViewDimension.TEX2DMS
+                        || block.viewDimension === ViewDimension.TEX2DMS_ARRAY);
+                    const sampling = samplingOverrides?.get(descriptorID);
+                    const sampledFormat = sampling?.format ?? this._host.resolveSampledTextureFormat?.(block.format, descriptorID)
+                        ?? gfxFormatToGPUTextureFormat(block.format);
+                    const { sampleType, samplerType } = resolveTextureSampling(
+                        block.sampleType ?? SampleType.FLOAT, sampledFormat, this._capabilities.float32Filterable, sampling?.comparison, multisampled,
+                    );
                     const storageFormat = kind === WebGPUBindingKind.STORAGE_TEXTURE
                         ? this._host.resolveStorageImageFormat?.(block.format, binding, descriptorID, overrides)
                             ?? gfxFormatToGPUTextureFormat(block.format) ?? overrides?.get(binding) ?? 'rgba8unorm'
                         : undefined;
-                    const nonFiltering = sampleType === 'unfilterable-float' || sampleType === 'sint' || sampleType === 'uint';
-                    const comparison = sampleType === 'depth';
                     resources.push({
                         descriptorID,
                         binding,
@@ -669,7 +686,7 @@ export class WebGPUPassBindingTable {
                             role: kind === WebGPUBindingKind.STORAGE_TEXTURE ? 'storage' : 'sampled',
                             dimension: viewDimension,
                         },
-                        samplerOptions: { comparison, nonFiltering },
+                        samplerOptions: { comparison: samplerType === 'comparison', nonFiltering: samplerType === 'non-filtering' },
                         defaultTexOptions: { dimension: viewDimension, sampleType, multisampled, storageFormat },
                         index: 0,
                     });
