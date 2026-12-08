@@ -28,7 +28,6 @@ import {
     Filter,
     Format,
     FormatInfos,
-    SampleType,
     SamplerInfo,
     ShaderStageFlagBit,
     TextureType,
@@ -54,6 +53,8 @@ import type {
 } from '../custom/layout-graph';
 import type { ResourceGraph } from '../custom/render-graph';
 import { UpdateFrequency } from '../custom/types';
+import { createWebGPUCapabilities } from './webgpu-capabilities';
+import type { WebGPUCapabilities } from './webgpu-capabilities';
 import {
     gfxAddressToGPU,
     gfxBlendFactorToGPU,
@@ -66,13 +67,15 @@ import {
     gfxMemoryAccessToStorageBufferType,
     gfxMemoryAccessToStorageTextureAccess,
     gfxPrimitiveToGPUTopology,
-    gfxSampleTypeToGPU,
     gfxStageToGPUShaderStage,
     gfxStencilOpToGPU,
     gfxTextureTypeToGPUViewDimension,
     gfxViewDimensionToGPU,
+    resolveTextureSampling,
+    textureSamplingOverridesKey,
     usesConstantBlendFactor,
 } from './webgpu-format-utils';
+import type { WebGPUTextureSamplingOverrides } from './webgpu-format-utils';
 import {
     DEFAULT_PASS_BINDING_IDLE_FRAMES,
     DEFAULT_SAMPLER_BINDING_OFFSET,
@@ -119,13 +122,13 @@ const DEFAULT_SAMPLER_INFO = new SamplerInfo(
 const SAMPLER_OPT_DEFAULT: WebGPUSamplerBindingOptions = {};
 const SAMPLER_OPT_NON_FILTERING: WebGPUSamplerBindingOptions = { nonFiltering: true };
 const SAMPLER_OPT_COMPARISON: WebGPUSamplerBindingOptions = { comparison: true };
-const SAMPLER_OPT_COMPARISON_NON_FILTERING: WebGPUSamplerBindingOptions = { comparison: true, nonFiltering: true };
 
 export interface WebGPUSceneBridgeInit {
     readonly device: GPUDevice;
     readonly context?: GPUCanvasContext | null;
     readonly layoutGraph: LayoutGraphData;
     readonly resourceGraph: ResourceGraph;
+    readonly capabilities?: WebGPUCapabilities;
     readonly float32Filterable?: boolean;
     readonly samplerBindingOffset?: number;
 }
@@ -234,6 +237,7 @@ function isGPUBufferLike (val: unknown): val is GPUBuffer {
 export class WebGPUSceneBridge
     implements IWebGPUResourceHost, IWebGPUPipelineHost, IWebGPUBindingHost {
     public readonly device: GPUDevice;
+    public readonly capabilities: WebGPUCapabilities;
     public readonly float32Filterable: boolean;
 
     private readonly _context: GPUCanvasContext | null;
@@ -274,8 +278,10 @@ export class WebGPUSceneBridge
         this._layoutGraph = init.layoutGraph;
         this._resourceGraph = init.resourceGraph;
         this._samplerBindingOffset = init.samplerBindingOffset ?? DEFAULT_SAMPLER_BINDING_OFFSET;
-        this.float32Filterable = init.float32Filterable
-            ?? (typeof init.device.features?.has === 'function' && init.device.features.has('float32-filterable'));
+        const capabilities = init.capabilities ?? createWebGPUCapabilities(init.device);
+        this.capabilities = !init.capabilities && init.float32Filterable !== undefined
+            ? { ...capabilities, float32Filterable: init.float32Filterable } : capabilities;
+        this.float32Filterable = this.capabilities.float32Filterable;
     }
 
     public static fromGfxDevice (
@@ -312,6 +318,7 @@ export class WebGPUSceneBridge
 
     public beginFrame (serial = this._serial + 1): void {
         this._serial = serial;
+        this._standaloneViews?.beginFrame(serial);
     }
 
     public endFrameSweep (maxIdleFrames = DEFAULT_PASS_BINDING_IDLE_FRAMES): void {
@@ -377,6 +384,7 @@ export class WebGPUSceneBridge
         layoutID: number,
         frequency: UpdateFrequency,
         storageFormatOverrides?: ReadonlyMap<number, GPUTextureFormat>,
+        samplingOverrides?: WebGPUTextureSamplingOverrides,
     ): GPUBindGroupLayout | null {
         if (layoutID === INVALID_ID) return null;
         const setData = this._layoutGraph.getLayout(layoutID).getSet(frequency);
@@ -384,6 +392,7 @@ export class WebGPUSceneBridge
         return this._getOrCreateBGLFromSetData(
             setData,
             storageFormatOverrides,
+            samplingOverrides,
         );
     }
 
@@ -391,6 +400,7 @@ export class WebGPUSceneBridge
         phaseID: number,
         programName: string,
         storageFormatOverrides?: ReadonlyMap<number, GPUTextureFormat>,
+        samplingOverrides?: ReadonlyMap<UpdateFrequency, WebGPUTextureSamplingOverrides>,
     ): GPUPipelineLayout {
         const lg = this._layoutGraph;
         const empty = this.getEmptyBindGroupLayout();
@@ -403,18 +413,25 @@ export class WebGPUSceneBridge
 
         if (phaseID !== INVALID_ID) {
             const parentID = lg.getParent(phaseID);
+            const passSampling = samplingOverrides?.get(UpdateFrequency.PER_PASS);
             if (parentID !== INVALID_ID) {
-                set0 = this.getBindGroupLayout(parentID, UpdateFrequency.PER_PASS, storageFormatOverrides) ?? empty;
+                set0 = this.getBindGroupLayout(parentID, UpdateFrequency.PER_PASS, storageFormatOverrides, passSampling) ?? empty;
             }
             if (set0 === empty) {
-                set0 = this.getBindGroupLayout(phaseID, UpdateFrequency.PER_PASS, storageFormatOverrides) ?? empty;
+                set0 = this.getBindGroupLayout(phaseID, UpdateFrequency.PER_PASS, storageFormatOverrides, passSampling) ?? empty;
             }
 
             // Set 3: PER_PHASE from phase
-            set3 = this.getBindGroupLayout(phaseID, UpdateFrequency.PER_PHASE, storageFormatOverrides) ?? empty;
+            set3 = this.getBindGroupLayout(
+                phaseID, UpdateFrequency.PER_PHASE, storageFormatOverrides, samplingOverrides?.get(UpdateFrequency.PER_PHASE),
+            ) ?? empty;
 
-            set1 = this._programBGL(phaseID, programName, UpdateFrequency.PER_BATCH, storageFormatOverrides);
-            set2 = this._programBGL(phaseID, programName, UpdateFrequency.PER_INSTANCE, storageFormatOverrides);
+            set1 = this._programBGL(
+                phaseID, programName, UpdateFrequency.PER_BATCH, storageFormatOverrides, samplingOverrides?.get(UpdateFrequency.PER_BATCH),
+            );
+            set2 = this._programBGL(
+                phaseID, programName, UpdateFrequency.PER_INSTANCE, storageFormatOverrides, samplingOverrides?.get(UpdateFrequency.PER_INSTANCE),
+            );
         }
 
         const key = `${this.uidOf(set0)}|${this.uidOf(set1)}|${this.uidOf(set2)}|${this.uidOf(set3)}`;
@@ -430,6 +447,7 @@ export class WebGPUSceneBridge
 
     private _programBGL (
         phaseID: number, programName: string, frequency: UpdateFrequency, overrides?: ReadonlyMap<number, GPUTextureFormat>,
+        samplingOverrides?: WebGPUTextureSamplingOverrides,
     ): GPUBindGroupLayout {
         if (phaseID === INVALID_ID) return this.getEmptyBindGroupLayout();
         const lg = this._layoutGraph;
@@ -440,7 +458,7 @@ export class WebGPUSceneBridge
             if (index !== undefined) setData = phase.shaderPrograms[index]?.layout.getSet(frequency);
         }
         setData ??= lg.getLayout(phaseID).getSet(frequency);
-        return setData ? this._getOrCreateBGLFromSetData(setData, overrides) : this.getEmptyBindGroupLayout();
+        return setData ? this._getOrCreateBGLFromSetData(setData, overrides, samplingOverrides) : this.getEmptyBindGroupLayout();
     }
 
     public getEmptyBindGroup (): GPUBindGroup {
@@ -452,16 +470,18 @@ export class WebGPUSceneBridge
         programName: string,
         frequency: UpdateFrequency.PER_BATCH | UpdateFrequency.PER_INSTANCE,
         storageFormatOverrides?: ReadonlyMap<number, GPUTextureFormat>,
+        samplingOverrides?: WebGPUTextureSamplingOverrides,
     ): number {
-        const layout = this._programBGL(phaseID, programName, frequency, storageFormatOverrides);
+        const layout = this._programBGL(phaseID, programName, frequency, storageFormatOverrides, samplingOverrides);
         return this._layoutDynamicCounts.get(layout) ?? 0;
     }
 
     public extractBindGroup (
         phaseID: number, programName: string, frequency: UpdateFrequency.PER_BATCH | UpdateFrequency.PER_INSTANCE,
         descriptorSet?: DescriptorSet | null, storageFormatOverrides?: ReadonlyMap<number, GPUTextureFormat>,
+        samplingOverrides?: WebGPUTextureSamplingOverrides,
     ): GPUBindGroup {
-        const layout = this._programBGL(phaseID, programName, frequency, storageFormatOverrides);
+        const layout = this._programBGL(phaseID, programName, frequency, storageFormatOverrides, samplingOverrides);
         if (layout === this.getEmptyBindGroupLayout()) return this.getEmptyBindGroup();
         const entries = this._bgEntriesScratch;
         const uids = this._bgUidsScratch;
@@ -483,11 +503,8 @@ export class WebGPUSceneBridge
                 key += `:${offset}:${size}`;
             } else if (slot.sampler) {
                 const sampler = descriptorSet?.getSampler(this._samplerGfxBindings.get(slot) ?? binding);
-                const comparison = slot.sampler.type === 'comparison';
-                const nonFiltering = slot.sampler.type === 'non-filtering';
-                const options = comparison
-                    ? (nonFiltering ? SAMPLER_OPT_COMPARISON_NON_FILTERING : SAMPLER_OPT_COMPARISON)
-                    : (nonFiltering ? SAMPLER_OPT_NON_FILTERING : SAMPLER_OPT_DEFAULT);
+                const options = slot.sampler.type === 'comparison' ? SAMPLER_OPT_COMPARISON
+                    : slot.sampler.type === 'non-filtering' ? SAMPLER_OPT_NON_FILTERING : SAMPLER_OPT_DEFAULT;
                 resource = (sampler && this.unwrapSampler(sampler, options)) ?? this.getDefaultSampler(options);
                 uid = this.uidOf(resource);
             } else {
@@ -524,6 +541,7 @@ export class WebGPUSceneBridge
     private _getOrCreateBGLFromSetData (
         setData: DescriptorSetData,
         storageFormatOverrides?: ReadonlyMap<number, GPUTextureFormat>,
+        samplingOverrides?: WebGPUTextureSamplingOverrides,
     ): GPUBindGroupLayout {
         let key = String(this.uidOf(setData));
         if (storageFormatOverrides && storageFormatOverrides.size > 0) {
@@ -532,9 +550,10 @@ export class WebGPUSceneBridge
             for (const [b, fmt] of sorted) parts.push(`${b}=${fmt}`);
             key = parts.join('|');
         }
+        if (samplingOverrides?.size) key += `;${textureSamplingOverridesKey(samplingOverrides)}`;
         let bgl = this._bglCache.get(key);
         if (!bgl) {
-            const entries = this._buildBGLEntries(setData.descriptorSetLayoutData, storageFormatOverrides);
+            const entries = this._buildBGLEntries(setData.descriptorSetLayoutData, storageFormatOverrides, samplingOverrides);
             bgl = entries.length === 0
                 ? this.getEmptyBindGroupLayout()
                 : this.device.createBindGroupLayout({ entries });
@@ -552,6 +571,7 @@ export class WebGPUSceneBridge
     private _buildBGLEntries (
         layoutData: DescriptorSetLayoutData,
         storageFormatOverrides?: ReadonlyMap<number, GPUTextureFormat>,
+        samplingOverrides?: WebGPUTextureSamplingOverrides,
     ): GPUBindGroupLayoutEntry[] {
         const entries: GPUBindGroupLayoutEntry[] = [];
         const { descriptorBlocks, bindingMap } = layoutData;
@@ -588,17 +608,18 @@ export class WebGPUSceneBridge
                     });
                     break;
                 case DescriptorTypeOrder.SAMPLER:
-                    entries.push({
-                        binding,
-                        visibility,
-                        sampler: { type: this._resolveSamplerBindingType(block.sampleType) },
-                    });
-                    break;
                 case DescriptorTypeOrder.TEXTURE:
                 case DescriptorTypeOrder.INPUT_ATTACHMENT:
                 case DescriptorTypeOrder.SAMPLER_TEXTURE: {
-                    const multisampled = block.viewDimension === ViewDimension.TEX2DMS || block.viewDimension === ViewDimension.TEX2DMS_ARRAY;
-                    const sampleType = gfxSampleTypeToGPU(block.sampleType, multisampled);
+                    const isSampler = block.type === DescriptorTypeOrder.SAMPLER;
+                    const multisampled = !isSampler && (block.viewDimension === ViewDimension.TEX2DMS || block.viewDimension === ViewDimension.TEX2DMS_ARRAY);
+                    const sampling = samplingOverrides?.get(desc.descriptorID);
+                    const format = sampling?.format ?? this.resolveSampledTextureFormat(block.format, desc.descriptorID);
+                    const { sampleType, samplerType } = resolveTextureSampling(block.sampleType, format, this.float32Filterable, sampling?.comparison, multisampled);
+                    if (isSampler) {
+                        entries.push({ binding, visibility, sampler: { type: samplerType } });
+                        break;
+                    }
                     entries.push({
                         binding,
                         visibility,
@@ -612,7 +633,7 @@ export class WebGPUSceneBridge
                         const samplerEntry: GPUBindGroupLayoutEntry = {
                             binding: binding + this._samplerBindingOffset,
                             visibility,
-                            sampler: { type: sampleType === 'unfilterable-float' ? 'non-filtering' : this._resolveSamplerBindingType(block.sampleType) },
+                            sampler: { type: samplerType },
                         };
                         this._samplerGfxBindings.set(samplerEntry, binding);
                         entries.push(samplerEntry);
@@ -640,13 +661,8 @@ export class WebGPUSceneBridge
         return entries;
     }
 
-    private _resolveSamplerBindingType (sampleType: SampleType): GPUSamplerBindingType {
-        if (sampleType === SampleType.UNFILTERABLE_FLOAT
-            || sampleType === SampleType.SINT
-            || sampleType === SampleType.UINT) {
-            return 'non-filtering';
-        }
-        return 'filtering';
+    public resolveSampledTextureFormat (blockFormat: Format, descriptorID: number): GPUTextureFormat | null {
+        return gfxFormatToGPUTextureFormat(blockFormat) ?? this._getGraphTextureFormat(descriptorID);
     }
 
     public resolveStorageImageFormat (
@@ -661,14 +677,17 @@ export class WebGPUSceneBridge
         }
         const overridden = overrides?.get(binding);
         if (overridden) return overridden;
+        return this._getGraphTextureFormat(descriptorID) ?? 'rgba8unorm';
+    }
+
+    private _getGraphTextureFormat (descriptorID: number): GPUTextureFormat | null {
         const name = this._layoutGraph.valueNames[descriptorID];
         if (name && this._resourceGraph.contains(name)) {
             const vid = this._resourceGraph.vertex(name);
             const desc = this._resourceGraph.getDesc(vid);
-            const mapped = gfxFormatToGPUTextureFormat(desc.format);
-            if (mapped) return mapped;
+            return gfxFormatToGPUTextureFormat(desc.format);
         }
-        return 'rgba8unorm';
+        return null;
     }
 
     // -------------------------------------------------------------------------
@@ -686,7 +705,7 @@ export class WebGPUSceneBridge
         if (!this._resourceTable) return null;
         const buf = this._resourceTable.getBuffer(name);
         if (!buf) return null;
-        return { buffer: buf, offset: 0, size: buf.size ?? 0 };
+        return { buffer: buf, offset: 0, size: this._resourceTable.getBufferLogicalSize(name)! };
     }
 
     public getSamplerByName (name: string, options?: WebGPUSamplerBindingOptions): GPUSampler | null {
@@ -722,6 +741,7 @@ export class WebGPUSceneBridge
         if (!table) {
             if (!this._standaloneViews) {
                 this._standaloneViews = new WebGPUResourceTable(this);
+                this._standaloneViews.beginFrame(this._serial);
                 this._standaloneViews.onViewEvict = (_v, uid): void => this.onResourceEvict(uid);
             }
             table = this._standaloneViews;
