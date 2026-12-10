@@ -32,7 +32,7 @@ import { WebGPUDrawRecorder } from '../webgpu/webgpu-draw-recorder';
 import type { WebGPUQueueBindings } from '../webgpu/webgpu-draw-recorder';
 import { gfxFormatToGPUTextureFormat, hasStencilFormat } from '../webgpu/webgpu-format-utils';
 import type { WebGPUTextureSampling } from '../webgpu/webgpu-format-utils';
-import { DEFAULT_PASS_BINDING_IDLE_FRAMES, WebGPUPassBindingTable } from '../webgpu/webgpu-pass-binding-table';
+import { WebGPUPassBindingTable } from '../webgpu/webgpu-pass-binding-table';
 import { WebGPUPipelineCache } from '../webgpu/webgpu-pipeline-cache';
 import { WebGPUResourceTable } from '../webgpu/webgpu-resource-table';
 import type { WebGPUColorAttachmentDesc, WebGPUDepthStencilAttachmentDesc, WebGPUTextureViewOptions } from '../webgpu/webgpu-resource-table';
@@ -273,6 +273,7 @@ export class WebGPUExecutor {
     private readonly _bindings: WebGPUQueueBindings[] = [];
     private readonly _sceneQueues = new Map<number, RenderQueue>();
     private readonly _uploads = new Map<UploadPair, { buffer: GPUBuffer; size: number }>();
+    private readonly _tempBuffers: GPUBuffer[] = [];
 
     constructor (init: WebGPUExecutorInit | WebGPUPipeline) {
         this._resources = init.resourceGraph;
@@ -308,7 +309,6 @@ export class WebGPUExecutor {
         const evict = (_object: GPUTexture | GPUTextureView | GPUBuffer, uid: number): void => {
             this.passBindingTable.onResourceEvict(uid);
             this.bridge.onResourceEvict(uid);
-            this.pipelineCache.onObjectEvict(uid);
         };
         this.resourceTable.onTextureEvict = this.resourceTable.onViewEvict = this.resourceTable.onBufferEvict = evict;
     }
@@ -331,11 +331,9 @@ export class WebGPUExecutor {
         this._encode(rg, encoder);
         device.queue.submit([encoder.finish()]);
 
-        for (const { buffer } of this._uploads.values()) buffer.destroy();
-        this._uploads.clear();
+        this._destroyTransientBuffers();
         this._writeStats();
         resourceTable.endFrameSweep();
-        pipelineCache.sweepIdle(DEFAULT_PASS_BINDING_IDLE_FRAMES);
         passBindingTable.endFrameSweep();
         bridge.endFrameSweep();
     }
@@ -351,8 +349,7 @@ export class WebGPUExecutor {
     }
 
     public release (): void {
-        for (const { buffer } of this._uploads.values()) buffer.destroy();
-        this._uploads.clear();
+        this._destroyTransientBuffers();
         this.culling.clear();
         this._sceneQueues.clear();
         this._bindings.length = 0;
@@ -365,12 +362,20 @@ export class WebGPUExecutor {
         this.resourceTable.release();
         this.passBindingTable.release();
         this.pipelineCache.release();
+        this.recorder.clearPipelineL1Cache();
         this.builtinQuads.destroy();
         this.bridge.release();
     }
 
     public destroy (): void {
         this.release();
+    }
+
+    private _destroyTransientBuffers (): void {
+        for (const buffer of this._tempBuffers) buffer.destroy();
+        this._tempBuffers.length = 0;
+        for (const { buffer } of this._uploads.values()) buffer.destroy();
+        this._uploads.clear();
     }
 
     private _syncResources (): void {
@@ -430,7 +435,8 @@ export class WebGPUExecutor {
                 const gfxBuffer = kind === ResourceGraphValue.ManagedBuffer || kind === ResourceGraphValue.PersistentBuffer
                     ? graph.value(kind, id).buffer : null;
                 if (gfxBuffer) {
-                    table.importBuffer(name, bridge.unwrapBufferSlice(gfxBuffer)!.buffer);
+                    const slice = bridge.unwrapBufferSlice(gfxBuffer)!;
+                    table.importBuffer(name, slice.buffer, slice.offset, slice.size);
                 } else {
                     const buffer = { label: name, size: desc.width, usage: bufferUsage(flags) };
                     if (transient) table.acquireTransientBuffer(name, buffer, first, last);
@@ -535,8 +541,10 @@ export class WebGPUExecutor {
             for (const pair of rg.value(RenderGraphValue.Copy, id).uploadPairs) {
                 if (!pair.source.byteLength || this._uploads.has(pair)) continue;
                 const size = pair.source.byteLength;
-                const targetSize = this.resourceTable.getBufferLogicalSize(pair.target);
-                if (targetSize === null || size > targetSize || size % 4) throw new Error(`Invalid WebGPU buffer upload to "${pair.target}"`);
+                const targetSlice = this.resourceTable.getBufferSlice(pair.target);
+                if (!targetSlice || size > targetSlice.size || size % 4 || targetSlice.offset % 4) {
+                    throw new Error(`Invalid WebGPU buffer upload to "${pair.target}"`);
+                }
                 const { device } = this.bridge;
                 const buffer = device.createBuffer({ size, usage: GPU_BUF_COPY_SRC | GPU_BUF_COPY_DST });
                 device.queue.writeBuffer(buffer, 0, pair.source);
@@ -845,7 +853,9 @@ export class WebGPUExecutor {
     private _encodeCopy (encoder: GPUCommandEncoder, pass: CopyPass): void {
         for (const pair of pass.uploadPairs) {
             const upload = this._uploads.get(pair);
-            if (upload) encoder.copyBufferToBuffer(upload.buffer, 0, this.resourceTable.getBuffer(pair.target)!, 0, upload.size);
+            if (!upload) continue;
+            const targetSlice = this.resourceTable.getBufferSlice(pair.target)!;
+            encoder.copyBufferToBuffer(upload.buffer, 0, targetSlice.buffer, targetSlice.offset, upload.size);
         }
         for (const pair of pass.copyPairs) this._copy(encoder, pair);
     }
@@ -853,10 +863,19 @@ export class WebGPUExecutor {
     private _copy (encoder: GPUCommandEncoder, pair: CopyPair | MovePair): void {
         const { source, target, mipLevels, numSlices, targetMostDetailedMip, targetFirstSlice, targetPlaneSlice } = pair;
         const table = this.resourceTable;
-        const sourceBuffer = table.getBuffer(source);
-        if (sourceBuffer) {
-            const size = Math.min(table.getBufferLogicalSize(source)!, table.getBufferLogicalSize(target)!);
-            encoder.copyBufferToBuffer(sourceBuffer, 0, table.getBuffer(target)!, 0, size);
+        const sourceSlice = table.getBufferSlice(source);
+        if (sourceSlice) {
+            const targetSlice = table.getBufferSlice(target)!;
+            const size = Math.min(sourceSlice.size, targetSlice.size);
+            if (size <= 0 || (sourceSlice.buffer === targetSlice.buffer && sourceSlice.offset === targetSlice.offset)) return;
+            if (sourceSlice.buffer === targetSlice.buffer) {
+                const temp = this.bridge.device.createBuffer({ size, usage: GPU_BUF_COPY_SRC | GPU_BUF_COPY_DST });
+                this._tempBuffers.push(temp);
+                encoder.copyBufferToBuffer(sourceSlice.buffer, sourceSlice.offset, temp, 0, size);
+                encoder.copyBufferToBuffer(temp, 0, targetSlice.buffer, targetSlice.offset, size);
+            } else {
+                encoder.copyBufferToBuffer(sourceSlice.buffer, sourceSlice.offset, targetSlice.buffer, targetSlice.offset, size);
+            }
             return;
         }
         const copy = 'sourceMostDetailedMip' in pair ? pair : null;

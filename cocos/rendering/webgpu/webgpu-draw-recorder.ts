@@ -23,11 +23,12 @@
 */
 
 import type { DrawBatch2D } from '../../2d/renderer/draw-batch';
-import type { DescriptorSet, InputAssembler, Rect, Shader } from '../../gfx';
+import type { Attribute, DescriptorSet, InputAssembler, Rect, Shader } from '../../gfx';
 import type { Pass } from '../../render-scene/core/pass';
 import type { Model } from '../../render-scene/scene/model';
 import type { Blit, Dispatch } from '../custom/render-graph';
-import { SceneFlags, UpdateFrequency } from '../custom/types';
+import { SceneFlags } from '../custom/types';
+import type { UpdateFrequency } from '../custom/types';
 import type { RenderDrawQueue, RenderInstancingQueue, RenderQueue } from '../custom/web-pipeline-types';
 import type { GeometryRenderer } from '../geometry-renderer';
 import { batchParticleDraws } from '../particle-instance-stream';
@@ -35,8 +36,14 @@ import type { PipelineSceneData } from '../pipeline-scene-data';
 import type { WebGPUBuiltinQuads, WebGPUPartialClear } from './webgpu-builtin-quads';
 import type { WebGPUTextureSamplingOverrides } from './webgpu-format-utils';
 import type { WebGPUBufferSlice, WebGPUPassBindResult } from './webgpu-pass-binding-table';
-import type { WebGPUPipelineCache, WebGPURenderTargetSignature, WebGPUVertexStreamLayout } from './webgpu-pipeline-cache';
-import type { WebGPUExtractedDrawBindings, WebGPUSceneBridge } from './webgpu-scene-bridge';
+import type {
+    WebGPUPipelineCache,
+    WebGPURenderPipelineEntry,
+    WebGPURenderTargetSignature,
+    WebGPUVertexStreamLayout,
+} from './webgpu-pipeline-cache';
+import { stridesMatch } from './webgpu-scene-bridge';
+import type { WebGPUCompiledSetInfo, WebGPUExtractedDrawBindings, WebGPUProgramLayoutInfo, WebGPUSceneBridge } from './webgpu-scene-bridge';
 
 export type WebGPUPassBindingSnapshot = Readonly<WebGPUPassBindResult>;
 
@@ -66,12 +73,41 @@ export interface WebGPUBundleHook {
 }
 
 type BindingEncoder = Pick<GPURenderPassEncoder, 'setBindGroup'>;
-type MaterialFrequency = UpdateFrequency.PER_BATCH | UpdateFrequency.PER_INSTANCE;
 type Scissor = [number, number, number, number];
 type Viewport = [...Scissor, number, number];
 
+interface L1RenderPipelineEntry {
+    readonly targetKey: string;
+    readonly passHash: number;
+    readonly attrHash: number;
+    readonly shader: Shader;
+    readonly pipelineLayout: GPUPipelineLayout;
+    readonly indexFormat: GPUIndexFormat | undefined;
+    readonly depthBiasEnabled: boolean;
+    readonly depthBias: number;
+    readonly depthBiasSlop: number;
+    readonly depthBiasClamp: number;
+    readonly attrs: readonly Attribute[];
+    readonly strides: readonly number[];
+    readonly entry: WebGPURenderPipelineEntry;
+    readonly needsBlendColor: boolean;
+}
+
 const NO_LIGHT_OFFSET = 0xFFFFFFFF;
 const EMPTY_OFFSETS = new Uint32Array();
+
+function attributesMatch (a: readonly Attribute[], b: readonly Attribute[]): boolean {
+    if (a.length !== b.length) return false;
+    for (let i = 0; i < a.length; ++i) {
+        const left = a[i];
+        const right = b[i];
+        if (left.name !== right.name || left.format !== right.format || left.stream !== right.stream
+            || left.isInstanced !== right.isInstanced || left.isNormalized !== right.isNormalized || left.location !== right.location) {
+            return false;
+        }
+    }
+    return true;
+}
 
 export class WebGPUDrawRecorder {
     public readonly stats: WebGPUFrameDrawStats = { drawCalls: 0, instances: 0, triangles: 0 };
@@ -89,6 +125,12 @@ export class WebGPUDrawRecorder {
     private _scissor: Scissor | undefined;
     private _dynamicOffsets = EMPTY_OFFSETS;
     private readonly _lightOffset = [0];
+    private _lastPhaseID = -1;
+    private _lastProgram = '';
+    private _lastBindings: WebGPUQueueBindings | null = null;
+    private _lastLayoutInfo: WebGPUProgramLayoutInfo | null = null;
+    private _pipelineL1ByPass = new WeakMap<Pass, L1RenderPipelineEntry[]>();
+    private _targetKey = '';
 
     constructor (
         private readonly _bridge: WebGPUSceneBridge,
@@ -104,6 +146,7 @@ export class WebGPUDrawRecorder {
     public beginRenderPass (pass: GPURenderPassEncoder, targetSignature: WebGPURenderTargetSignature): void {
         this._renderPass = pass;
         this._targetSignature = targetSignature;
+        this._targetKey = `${targetSignature.sampleCount}|${targetSignature.depthStencilFormat ?? ''}|${targetSignature.depthReadOnly ? 1 : 0}|${targetSignature.stencilReadOnly ? 1 : 0}|${targetSignature.colorFormats.join(',')}`;
         this.resetPassState();
     }
 
@@ -119,6 +162,14 @@ export class WebGPUDrawRecorder {
         this._indexBuffer = null;
         this._indexFormat = undefined;
         this._stencilRef = this._viewport = this._scissor = undefined;
+        this._lastPhaseID = -1;
+        this._lastProgram = '';
+        this._lastBindings = null;
+        this._lastLayoutInfo = null;
+    }
+
+    public clearPipelineL1Cache (): void {
+        this._pipelineL1ByPass = new WeakMap();
     }
 
     public resetFrameStats (): void {
@@ -177,7 +228,7 @@ export class WebGPUDrawRecorder {
         const pass = blit.material!.passes[blit.passID];
         pass.update();
         const draw = this._quads.fullscreenBindings;
-        const topology = this._bindRenderDraw(pass, pass.getShaderVariant(), this._quads.fullscreenVertexLayouts, draw, local, bindings);
+        const topology = this._bindRenderDraw(pass, pass.getShaderVariant(), null, this._quads.fullscreenVertexLayouts, draw, local, bindings);
         this._quads.drawBlit(this._renderPass);
         this._countDraw(topology, draw.drawInfo.indexCount, 1);
     }
@@ -235,13 +286,14 @@ export class WebGPUDrawRecorder {
         const shader = pass.getShaderVariant();
         const program = shader && this._bridge.extractComputeProgram(shader);
         if (!program) throw new Error(`No WebGPU compute program for ${pass.program}`);
-        const { pipeline } = this._pipelines.getOrCreateComputePipeline(this._getLayout(pass, bindings), program);
+        const layoutInfo = this._getLayoutInfo(pass, bindings);
+        const { pipeline } = this._pipelines.getOrCreateComputePipeline(layoutInfo.pipelineLayout, program);
         const encoder = this._computePass;
         if (this._pipeline !== pipeline) {
             encoder.setPipeline(pipeline);
             this._pipeline = pipeline;
         }
-        this._bindDrawGroups(encoder, pass, null, bindings);
+        this._bindDrawGroups(encoder, pass, null, bindings, layoutInfo);
         encoder.dispatchWorkgroups(item.threadGroupCountX, item.threadGroupCountY, item.threadGroupCountZ);
     }
 
@@ -276,7 +328,7 @@ export class WebGPUDrawRecorder {
         if (draw.indirectBuffer) throw new Error('WebGPU draw recorder requires direct draw arguments');
         const { drawInfo: info, indexBuffer } = draw;
         const indexed = !!indexBuffer && info.indexCount > 0;
-        const topology = this._bindRenderDraw(pass, shader, this._bridge.extractVertexLayouts(ia), draw, local, bindings, localOffsets);
+        const topology = this._bindRenderDraw(pass, shader, ia, null, draw, local, bindings, localOffsets);
         if (indexed) {
             this._renderPass.drawIndexed(info.indexCount, info.instanceCount, info.firstIndex, info.vertexOffset, info.firstInstance);
         } else {
@@ -286,14 +338,12 @@ export class WebGPUDrawRecorder {
     }
 
     private _bindRenderDraw (
-        pass: Pass, shader: Shader | null, layouts: readonly WebGPUVertexStreamLayout[], draw: WebGPUExtractedDrawBindings,
-        local: DescriptorSet | null, bindings: WebGPUQueueBindings, localOffsets?: readonly number[],
+        pass: Pass, shader: Shader | null, ia: InputAssembler | null, explicitLayouts: readonly WebGPUVertexStreamLayout[] | null,
+        draw: WebGPUExtractedDrawBindings, local: DescriptorSet | null, bindings: WebGPUQueueBindings, localOffsets?: readonly number[],
     ): GPUPrimitiveTopology {
-        const program = shader && this._bridge.extractGraphicsProgram(shader);
-        if (!program) throw new Error(`No WebGPU graphics program for ${pass.program}`);
-        const { state, blendColor } = this._bridge.extractRenderState(pass, draw.indexFormat);
-        const entry = this._pipelines.getOrCreateRenderPipeline(this._getLayout(pass, bindings), program, state, layouts, this._targetSignature);
+        const layoutInfo = this._getLayoutInfo(pass, bindings);
         const encoder = this._renderPass;
+        const entry = this._resolveRenderPipeline(encoder, pass, shader, ia, explicitLayouts, layoutInfo.pipelineLayout, draw.indexFormat);
         if (this._pipeline !== entry.pipeline) {
             encoder.setPipeline(entry.pipeline);
             this._pipeline = entry.pipeline;
@@ -302,23 +352,79 @@ export class WebGPUDrawRecorder {
             encoder.setStencilReference(entry.stencilRef);
             this._stencilRef = entry.stencilRef;
         }
-        if (blendColor) encoder.setBlendConstant(blendColor);
-        this._bindDrawGroups(encoder, pass, local, bindings, localOffsets);
+        this._bindDrawGroups(encoder, pass, local, bindings, layoutInfo, localOffsets);
         this._bindBuffers(draw);
         return entry.topology;
     }
 
-    private _getLayout (pass: Pass, bindings: WebGPUQueueBindings): GPUPipelineLayout {
-        return this._bridge.getPipelineLayout(pass.phaseID, pass.program, bindings.storageFormatOverrides, bindings.samplingOverrides);
+    private _resolveRenderPipeline (
+        encoder: GPURenderPassEncoder, pass: Pass, shader: Shader | null, ia: InputAssembler | null,
+        explicitLayouts: readonly WebGPUVertexStreamLayout[] | null, pipelineLayout: GPUPipelineLayout, indexFormat: GPUIndexFormat | undefined,
+    ): WebGPURenderPipelineEntry {
+        const targetKey = this._targetKey;
+        const passHash = pass.hash;
+        const rs = pass.rasterizerState;
+        const { depthBias, depthBiasSlop, depthBiasClamp } = rs;
+        const depthBiasEnabled = !!rs.depthBiasEnabled;
+        const canUseL1 = typeof passHash === 'number' && shader !== null && ia !== null && explicitLayouts === null;
+        const bucket = canUseL1 ? this._pipelineL1ByPass.get(pass) : undefined;
+        if (bucket && ia) {
+            for (const hit of bucket) {
+                if (hit.targetKey === targetKey && hit.passHash === passHash && hit.attrHash === ia.attributesHash && hit.shader === shader
+                    && hit.pipelineLayout === pipelineLayout && hit.indexFormat === indexFormat
+                    && hit.depthBiasEnabled === depthBiasEnabled && hit.depthBias === depthBias
+                    && hit.depthBiasSlop === depthBiasSlop && hit.depthBiasClamp === depthBiasClamp
+                    && stridesMatch(hit.strides, ia.vertexBuffers) && attributesMatch(hit.attrs, ia.attributes)) {
+                    if (hit.needsBlendColor) {
+                        const bc = pass.blendState.blendColor;
+                        encoder.setBlendConstant([bc.x, bc.y, bc.z, bc.w]);
+                    }
+                    return hit.entry;
+                }
+            }
+        }
+
+        const program = shader && this._bridge.extractGraphicsProgram(shader);
+        if (!program) throw new Error(`No WebGPU graphics program for ${pass.program}`);
+        const { state, blendColor } = this._bridge.extractRenderState(pass, indexFormat);
+        const layouts = explicitLayouts ?? this._bridge.extractVertexLayouts(ia!);
+        const entry = this._pipelines.getOrCreateRenderPipeline(pipelineLayout, program, state, layouts, this._targetSignature);
+        if (blendColor) encoder.setBlendConstant(blendColor);
+        if (canUseL1 && shader && ia) {
+            const record: L1RenderPipelineEntry = {
+                targetKey, passHash, shader, pipelineLayout, indexFormat, depthBiasEnabled, depthBias, depthBiasSlop, depthBiasClamp,
+                attrHash: ia.attributesHash, attrs: ia.attributes, strides: ia.vertexBuffers.map((buffer) => buffer.stride), entry,
+                needsBlendColor: blendColor !== null,
+            };
+            if (!bucket) this._pipelineL1ByPass.set(pass, [record]);
+            else bucket.push(record);
+        }
+        return entry;
+    }
+
+    private _getLayoutInfo (pass: Pass, bindings: WebGPUQueueBindings): WebGPUProgramLayoutInfo {
+        if (this._lastLayoutInfo !== null && this._lastPhaseID === pass.phaseID
+            && this._lastProgram === pass.program && this._lastBindings === bindings) {
+            return this._lastLayoutInfo;
+        }
+        const info = this._bridge.getProgramLayoutInfo(
+            pass.phaseID, pass.program, bindings.storageFormatOverrides, bindings.samplingOverrides,
+        );
+        this._lastPhaseID = pass.phaseID;
+        this._lastProgram = pass.program;
+        this._lastBindings = bindings;
+        this._lastLayoutInfo = info;
+        return info;
     }
 
     private _bindDrawGroups (
-        encoder: BindingEncoder, pass: Pass, local: DescriptorSet | null, bindings: WebGPUQueueBindings, localOffsets?: readonly number[],
+        encoder: BindingEncoder, pass: Pass, local: DescriptorSet | null, bindings: WebGPUQueueBindings,
+        layoutInfo: WebGPUProgramLayoutInfo, localOffsets?: readonly number[],
     ): void {
         const { passBinding, phaseBinding } = bindings;
         this._bindPassGroup(encoder, 0, passBinding);
-        this._bindProgramGroup(encoder, 1, pass, UpdateFrequency.PER_BATCH, pass.descriptorSet, bindings);
-        this._bindProgramGroup(encoder, 2, pass, UpdateFrequency.PER_INSTANCE, local, bindings, localOffsets);
+        this._bindProgramGroup(encoder, 1, layoutInfo.set1, pass.descriptorSet);
+        this._bindProgramGroup(encoder, 2, layoutInfo.set2, local, localOffsets);
         this._bindPassGroup(encoder, 3, phaseBinding);
     }
 
@@ -331,14 +437,10 @@ export class WebGPUDrawRecorder {
     }
 
     private _bindProgramGroup (
-        encoder: BindingEncoder, index: number, pass: Pass, frequency: MaterialFrequency,
-        descriptorSet: DescriptorSet | null, bindings: WebGPUQueueBindings, offsets?: readonly number[],
+        encoder: BindingEncoder, index: number, setInfo: WebGPUCompiledSetInfo, descriptorSet: DescriptorSet | null, offsets?: readonly number[],
     ): void {
-        const { phaseID, program } = pass;
-        const { storageFormatOverrides } = bindings;
-        const sampling = bindings.samplingOverrides?.get(frequency);
-        const group = this._bridge.extractBindGroup(phaseID, program, frequency, descriptorSet, storageFormatOverrides, sampling);
-        const count = this._bridge.getProgramDynamicOffsetCount(phaseID, program, frequency, storageFormatOverrides, sampling);
+        const group = this._bridge.extractBindGroupForSet(setInfo, descriptorSet);
+        const count = setInfo.dynamicOffsetCount;
         if (this._dynamicOffsets.length < count) this._dynamicOffsets = new Uint32Array(count);
         for (let i = 0; i < count; ++i) this._dynamicOffsets[i] = offsets?.[i] ?? 0;
         this._bindGroup(encoder, index, group, this._dynamicOffsets, 0, count);
