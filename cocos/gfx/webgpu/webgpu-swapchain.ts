@@ -139,17 +139,17 @@ export class WebGPUSwapchain extends Swapchain {
     }
 
     public get colorTexture (): Texture {
-        (this._colorTexture as WebGPUTexture).gpuTexture.gpuTexture = WebGPUDeviceManager.instance.context.getCurrentTexture();
+        (this._colorTexture as WebGPUTexture).setSwapchainGPUTexture(WebGPUDeviceManager.instance.context.getCurrentTexture());
         return this._colorTexture;
     }
 
     public get colorGPUTexture (): GPUTexture {
-        (this._colorTexture as WebGPUTexture).gpuTexture.gpuTexture = WebGPUDeviceManager.instance.context.getCurrentTexture();
+        (this._colorTexture as WebGPUTexture).setSwapchainGPUTexture(WebGPUDeviceManager.instance.context.getCurrentTexture());
         return (this._colorTexture as WebGPUTexture).gpuTexture.gpuTexture!;
     }
 
     public get colorGPUTextureView (): GPUTextureView {
-        (this._colorTexture as WebGPUTexture).gpuTexture.gpuTexture = WebGPUDeviceManager.instance.context.getCurrentTexture();
+        (this._colorTexture as WebGPUTexture).setSwapchainGPUTexture(WebGPUDeviceManager.instance.context.getCurrentTexture());
         return (this._colorTexture as WebGPUTexture).gpuTexture.gpuTexture!.createView();
     }
 
@@ -186,7 +186,7 @@ export class WebGPUSwapchain extends Swapchain {
             width,
             height,
         });
-        (this._colorTexture as WebGPUTexture).gpuTexture.gpuTexture = device.context.getCurrentTexture();
+        (this._colorTexture as WebGPUTexture).setSwapchainGPUTexture(device.context.getCurrentTexture());
         return (this._colorTexture as WebGPUTexture);
     }
 

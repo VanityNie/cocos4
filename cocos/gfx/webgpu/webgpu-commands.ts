@@ -23,7 +23,7 @@
 */
 
 import { CachedArray } from '../../core/memop/cached-array';
-import { BufferSource, DrawInfo, IndirectBuffer, Texture } from '..';
+import { BufferSource, DrawInfo, Texture } from '..';
 import {
     BufferUsageBit,
     ColorMask,
@@ -588,7 +588,7 @@ export function WebGPUCmdFuncCreateBuffer (device: WebGPUDevice, gpuBuffer: IWeb
     const nativeDevice: GPUDevice = device.nativeDevice!;
 
     const bufferDesc = {} as GPUBufferDescriptor;
-    bufferDesc.size = gpuBuffer.size;
+    bufferDesc.size = Math.max(4, Math.ceil(gpuBuffer.size / 4) * 4);
 
     let bufferUsage = 0x0;
     if ((gpuBuffer.usage & BufferUsageBit.INDEX || gpuBuffer.usage & BufferUsageBit.VERTEX) && !(gpuBuffer.usage & BufferUsageBit.TRANSFER_DST)) {
@@ -633,43 +633,28 @@ export function WebGPUCmdFuncUpdateBuffer (
     offset: number,
     size: number,
 ): void {
-    if (gpuBuffer.usage & BufferUsageBit.INDIRECT) {
+    if ((gpuBuffer.usage & BufferUsageBit.INDIRECT) && 'drawInfos' in buffer) {
         gpuBuffer.indirects.length = offset;
-        Array.prototype.push.apply(gpuBuffer.indirects, (buffer as IndirectBuffer).drawInfos);
-    } else {
-        const nativeDevice: GPUDevice = device.nativeDevice!;
-        let buff = buffer as ArrayBuffer;
-        let rawBuffer: ArrayBuffer;
-
-        // arraybuffer size not equal to buff.bytelength, so new another array
-        buff = buff.slice(0, size);
-
-        if ('buffer' in buff) {
-            // es-lint as any
-            rawBuffer = (buff as any).buffer;
-        } else {
-            rawBuffer = buff;
-        }
-
-        if (rawBuffer.byteLength !== size) {
-            rawBuffer = rawBuffer.slice(0, size);
-        }
-        // Buffer.gpubuffer may not able to be mapped directly, so staging buffer here.
-        const stagingBuffer = nativeDevice.createBuffer({
-            label: `staging buffer ${size}`,
-            size,
-            usage: GPUBufferUsage.MAP_WRITE | GPUBufferUsage.COPY_SRC,
-            mappedAtCreation: true,
-        });
-        const mappedRange = stagingBuffer.getMappedRange();
-        new Uint8Array(mappedRange).set(new Uint8Array(rawBuffer));
-        stagingBuffer.unmap();
-        const commandEncoder = nativeDevice.createCommandEncoder();
-        commandEncoder.copyBufferToBuffer(stagingBuffer, 0, gpuBuffer.gpuBuffer as GPUBuffer, offset, size);
-        const commandBuffer = commandEncoder.finish();
-        nativeDevice.queue.submit([commandBuffer]);
-        stagingBuffer.destroy();
+        Array.prototype.push.apply(gpuBuffer.indirects, buffer.drawInfos);
+        return;
     }
+
+    const logicalSize = Math.min(size, Math.max(0, gpuBuffer.size - offset));
+    if (logicalSize <= 0) return;
+    const alignedSize = Math.ceil(logicalSize / 4) * 4;
+
+    const nativeDevice = device.nativeDevice!;
+    const source = ArrayBuffer.isView(buffer)
+        ? new Uint8Array(buffer.buffer, buffer.byteOffset, buffer.byteLength)
+        : new Uint8Array(buffer as ArrayBuffer);
+    if (alignedSize === logicalSize && source.byteLength >= alignedSize) {
+        nativeDevice.queue.writeBuffer(gpuBuffer.gpuBuffer!, gpuBuffer.gpuOffset + offset, source, 0, alignedSize);
+        return;
+    }
+
+    const padded = new Uint8Array(alignedSize);
+    padded.set(source.subarray(0, Math.min(source.byteLength, logicalSize)));
+    nativeDevice.queue.writeBuffer(gpuBuffer.gpuBuffer!, gpuBuffer.gpuOffset + offset, padded, 0, alignedSize);
 }
 
 export function WebGPUCmdFuncCreateTexture (device: WebGPUDevice, gpuTexture: IWebGPUTexture): void {
