@@ -22,13 +22,17 @@
  THE SOFTWARE.
 */
 
+import { Buffer } from '../base/buffer';
 import { DescriptorSet } from '../base/descriptor-set';
+import { Sampler } from '../base/states/sampler';
+import { Texture } from '../base/texture';
 import { WebGPUBuffer } from './webgpu-buffer';
 import { IWebGPUGPUDescriptorSet, IWebGPUGPUDescriptor } from './webgpu-gpu-objects';
 import { WebGPUSampler } from './webgpu-sampler';
 import { WebGPUTexture } from './webgpu-texture';
 import { WebGPUDescriptorSetLayout } from './webgpu-descriptor-set-layout';
 import {
+    AccessFlagBit,
     DescriptorSetInfo,
     DESCRIPTOR_BUFFER_TYPE,
     DESCRIPTOR_SAMPLER_TYPE,
@@ -49,6 +53,11 @@ export class WebGPUDescriptorSet extends DescriptorSet {
     private _gpuDescriptorSet: IWebGPUGPUDescriptorSet | null = null;
     private _bindGroupEntries: Map<number, GPUBindGroupEntry> = new Map<number, GPUBindGroupEntry>();
     private _dynamicOffsets: number[] = [];
+    private _bindingVersion = 1;
+
+    public get bindingVersion (): number {
+        return this._bindingVersion;
+    }
 
     get dynamicOffsets (): number[] {
         return this._dynamicOffsets;
@@ -83,15 +92,35 @@ export class WebGPUDescriptorSet extends DescriptorSet {
                 });
             }
         }
+        ++this._bindingVersion;
     }
 
     public destroy (): void {
+        ++this._bindingVersion;
         this._layout = null;
         this._gpuDescriptorSet = null;
         this._buffers.length = 0;
         this._textures.length = 0;
         this._samplers.length = 0;
         this._bindGroupEntries.clear();
+    }
+
+    public bindBuffer (binding: number, buffer: Buffer, index = 0): void {
+        const previous = this.getBuffer(binding, index);
+        super.bindBuffer(binding, buffer, index);
+        if (previous !== this.getBuffer(binding, index)) { ++this._bindingVersion; }
+    }
+
+    public bindTexture (binding: number, texture: Texture, index = 0, flags = AccessFlagBit.NONE): void {
+        const previous = this.getTexture(binding, index);
+        super.bindTexture(binding, texture, index, flags);
+        if (previous !== this.getTexture(binding, index)) { ++this._bindingVersion; }
+    }
+
+    public bindSampler (binding: number, sampler: Sampler, index = 0): void {
+        const previous = this.getSampler(binding, index);
+        super.bindSampler(binding, sampler, index);
+        if (previous !== this.getSampler(binding, index)) { ++this._bindingVersion; }
     }
 
     private _bindBufferEntry (bind: DescriptorSetLayoutBinding, buffer: WebGPUBuffer): void {

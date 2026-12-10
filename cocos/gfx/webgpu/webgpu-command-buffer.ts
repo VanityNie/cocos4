@@ -53,8 +53,8 @@ import {
     clearRect,
     WebGPUCmd,
     WebGPUCmdCopyBufferToTexture,
+    WebGPUCmdFuncUpdateBuffer,
     WebGPUCmdPackage,
-    WebGPUCmdUpdateBuffer,
 } from './webgpu-commands';
 import { WebGPUFramebuffer } from './webgpu-framebuffer';
 import {
@@ -567,7 +567,7 @@ export class WebGPUCommandBuffer extends CommandBuffer {
         }
     }
 
-    public updateBuffer (buffer: Buffer, data: BufferSource, offset?: number, size?: number): void {
+    public updateBuffer (buffer: Buffer, data: BufferSource, size?: number): void {
         if (this._type === CommandBufferType.PRIMARY && this._isInRenderPass) {
             errorID(16329);
             return;
@@ -576,25 +576,8 @@ export class WebGPUCommandBuffer extends CommandBuffer {
         if (!gpuBuffer) {
             return;
         }
-        const cmd = this._webGPUAllocator!.updateBufferCmdPool.alloc(WebGPUCmdUpdateBuffer);
-        let buffSize = 0;
-        let buff: BufferSource | null = null;
-
-        // TODO: Have to copy to staging buffer first to make this work for the execution is deferred.
-        // But since we are using specialized primary command buffers in WebGL backends, we leave it as is for now
-        if (buffer.usage & BufferUsageBit.INDIRECT) {
-            buff = data;
-        } else {
-            if (size !== undefined) {
-                buffSize = size;
-            } else {
-                buffSize = (data as ArrayBuffer).byteLength;
-            }
-            buff = data;
-        }
-        const device = WebGPUDeviceManager.instance;
-        const nativeDevice = (device).nativeDevice;
-        nativeDevice?.queue.writeBuffer(gpuBuffer.gpuBuffer!, gpuBuffer.gpuOffset, buff as ArrayBuffer);
+        const buffSize = ((buffer.usage & BufferUsageBit.INDIRECT) && 'drawInfos' in data) ? 0 : (size ?? (data as ArrayBuffer).byteLength);
+        WebGPUCmdFuncUpdateBuffer(WebGPUDeviceManager.instance, gpuBuffer, data, 0, buffSize);
     }
 
     public copyBuffersToTexture (buffers: ArrayBufferView[], texture: Texture, regions: BufferTextureCopy[]): void {

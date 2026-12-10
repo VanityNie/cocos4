@@ -43,9 +43,11 @@ import {
 } from './webgpu-commands';
 import { IWebGPUTexture } from './webgpu-gpu-objects';
 
+const RENDER_ATTACHMENT_USAGE = 0x0010;
+
 export class WebGPUTexture extends Texture {
     public getTextureHandle (): TextureHandle {
-        const gpuTexture = this._gpuTexture;
+        const gpuTexture = this.gpuTexture;
         if (!gpuTexture) {
             return 0;
         }
@@ -63,28 +65,44 @@ export class WebGPUTexture extends Texture {
         this.initialize(texInfo, true);
     }
     get gpuTexture (): IWebGPUTexture {
-        return this._gpuTexture!;
+        return this._gpuTexture && this._parentTexture ? this._parentTexture.gpuTexture : this._gpuTexture!;
     }
 
     private _gpuTexture: IWebGPUTexture | null = null;
     private _texDescriptor: GPUTextureDescriptor | null = null;
     private _lodLevel = 0;
     private _hasChange = false;
+    private _resourceVersion = 1;
+    private _parentTexture: WebGPUTexture | null = null;
+
+    public get resourceVersion (): number {
+        return this._parentTexture ? this._resourceVersion + this._parentTexture.resourceVersion : this._resourceVersion;
+    }
+
+    public setSwapchainGPUTexture (tex: GPUTexture): void {
+        if (this._gpuTexture && this._gpuTexture.gpuTexture !== tex) {
+            this._gpuTexture.gpuTexture = tex;
+            ++this._resourceVersion;
+        }
+    }
+
     get lodLevel (): number {
         return this._lodLevel;
     }
     get hasChange (): boolean {
-        return this._hasChange;
+        return this._hasChange || (this._parentTexture?.hasChange ?? false);
     }
     public resetChange (): void {
         this._hasChange = false;
     }
     public initialize (info: Readonly<TextureInfo> | Readonly<TextureViewInfo>, isSwapchainTexture?: boolean): void {
+        const previousVersion = this.resourceVersion;
         let texInfo = info as Readonly<TextureInfo>;
         const viewInfo = info as Readonly<TextureViewInfo>;
-        if ('texture' in info) {
-            texInfo = viewInfo.texture.info;
-            this._isTextureView = true;
+        const parent = this._parentTexture = 'texture' in info ? info.texture as WebGPUTexture : null;
+        this._isTextureView = parent !== null;
+        if (parent) {
+            texInfo = parent.info;
         }
 
         this._info.copy(texInfo);
@@ -96,7 +114,7 @@ export class WebGPUTexture extends Texture {
             this.depth,
             this._info.levelCount,
         ) * this._info.layerCount;
-        if (!this._isTextureView) {
+        if (!parent) {
             this._gpuTexture = {
                 type: texInfo.type,
                 format: texInfo.format,
@@ -117,7 +135,7 @@ export class WebGPUTexture extends Texture {
                 gpuInternalFmt: 'rgba8unorm',
                 gpuFormat: 'rgba8unorm',
                 gpuType: 0,
-                gpuUsage: GPUTextureUsage.RENDER_ATTACHMENT,
+                gpuUsage: RENDER_ATTACHMENT_USAGE,
                 gpuTexture: undefined,
                 gpuRenderbuffer: null,
                 gpuWrapS: 'clamp-to-edge',
@@ -146,8 +164,9 @@ export class WebGPUTexture extends Texture {
         } else {
             this._viewInfo.copy(viewInfo);
             this._lodLevel = viewInfo.baseLevel;
-            this._gpuTexture = (viewInfo.texture as WebGPUTexture)._gpuTexture;
+            this._gpuTexture = parent.gpuTexture;
         }
+        this._resourceVersion = Math.max(this._resourceVersion, previousVersion - (parent?.resourceVersion ?? 0)) + 1;
     }
 
     set gpuFormat (val: GPUTextureFormat) {
@@ -157,17 +176,19 @@ export class WebGPUTexture extends Texture {
             this._gpuTexture.format =  WGPUFormatToGFXFormat(val);
             WebGPUCmdFuncCreateTexture(device, this._gpuTexture);
             this._hasChange = true;
+            ++this._resourceVersion;
         }
     }
 
     public getNativeTextureView (): GPUTextureView | null {
-        if (!this._gpuTexture || !this._gpuTexture.gpuTexture) {
+        const gpuTexture = this.gpuTexture;
+        if (!gpuTexture || !gpuTexture.gpuTexture) {
             return null;
         }
-        return this._gpuTexture.gpuTexture.createView({
-            format: this.gpuTexture.gpuFormat,
-            dimension: this._gpuTexture.gpuTarget,
-            mipLevelCount: this._gpuTexture.mipLevel,
+        return gpuTexture.gpuTexture.createView({
+            format: gpuTexture.gpuFormat,
+            dimension: gpuTexture.gpuTarget,
+            mipLevelCount: gpuTexture.mipLevel,
             arrayLayerCount: this.viewInfo.layerCount,
             baseMipLevel: 0,
             baseArrayLayer: 0,
@@ -175,6 +196,7 @@ export class WebGPUTexture extends Texture {
     }
 
     public destroy (): void {
+        ++this._resourceVersion;
         this._hasChange = true;
         if (this._isTextureView || (!this._isTextureView && !this._gpuTexture)) {
             this._gpuTexture = null;
@@ -190,6 +212,7 @@ export class WebGPUTexture extends Texture {
         if (this._info.width === width && this._info.height === height) {
             return;
         }
+        ++this._resourceVersion;
         if (this._info.levelCount === WebGPUTexture.getLevelCount(this._info.width, this._info.height)) {
             this._info.levelCount = WebGPUTexture.getLevelCount(width, height);
         } else if (this._info.levelCount > 1) {
