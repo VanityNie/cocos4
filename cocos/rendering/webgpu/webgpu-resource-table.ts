@@ -118,6 +118,7 @@ type IdleCount = 'idleTextures' | 'idleBuffers';
 
 interface NamedResource<T extends Resource> {
     readonly resource: T;
+    readonly byteOffset?: number;
     logicalByteSize?: number;
 }
 
@@ -259,9 +260,9 @@ export class WebGPUResourceTable {
         return texture;
     }
 
-    public importBuffer (name: string, buffer: GPUBuffer): GPUBuffer {
+    public importBuffer (name: string, buffer: GPUBuffer, byteOffset = 0, logicalByteSize = Math.max(0, buffer.size - byteOffset)): GPUBuffer {
         this._buffers.external.add(buffer);
-        this._buffers.frame.set(name, { resource: buffer, logicalByteSize: buffer.size });
+        this._buffers.frame.set(name, { resource: buffer, byteOffset, logicalByteSize });
         return buffer;
     }
 
@@ -344,6 +345,11 @@ export class WebGPUResourceTable {
 
     public getBufferLogicalSize (name: string): number | null {
         return (this._buffers.frame.get(name) ?? this._buffers.persistent.get(name))?.logicalByteSize ?? null;
+    }
+
+    public getBufferSlice (name: string): { buffer: GPUBuffer; offset: number; size: number } | null {
+        const entry = this._buffers.frame.get(name) ?? this._buffers.persistent.get(name);
+        return entry ? { buffer: entry.resource, offset: entry.byteOffset ?? 0, size: entry.logicalByteSize! } : null;
     }
 
     public getTextureView (texture: GPUTexture, options?: WebGPUTextureViewOptions): GPUTextureView {
