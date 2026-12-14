@@ -171,8 +171,8 @@ export class WebGPUTexture extends Texture {
 
     set gpuFormat (val: GPUTextureFormat) {
         if (!this._isTextureView && this._gpuTexture && !this._gpuTexture.isSwapchainTexture) {
-            WebGPUCmdFuncDestroyTexture(this._gpuTexture);
             const device = WebGPUDeviceManager.instance;
+            WebGPUCmdFuncDestroyTexture(this._gpuTexture, device);
             this._gpuTexture.format =  WGPUFormatToGFXFormat(val);
             WebGPUCmdFuncCreateTexture(device, this._gpuTexture);
             this._hasChange = true;
@@ -202,8 +202,8 @@ export class WebGPUTexture extends Texture {
             this._gpuTexture = null;
             return;
         }
-        WebGPUCmdFuncDestroyTexture(this._gpuTexture!);
         const device = WebGPUDeviceManager.instance;
+        WebGPUCmdFuncDestroyTexture(this._gpuTexture!, device);
         device.memoryStatus.textureSize -= this._size;
         this._gpuTexture = null;
     }
