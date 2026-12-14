@@ -617,7 +617,12 @@ export function WebGPUCmdFuncCreateBuffer (device: WebGPUDevice, gpuBuffer: IWeb
 
 export function WebGPUCmdFuncDestroyBuffer (device: WebGPUDevice, gpuBuffer: IWebGPUGPUBuffer): void {
     if (gpuBuffer.gpuBuffer) {
-        gpuBuffer.gpuBuffer.destroy();
+        if (typeof device.deferDestroyResource === 'function') {
+            device.deferDestroyResource(gpuBuffer.gpuBuffer);
+        } else {
+            gpuBuffer.gpuBuffer.destroy();
+        }
+        gpuBuffer.gpuBuffer = null;
     }
 }
 
@@ -644,16 +649,17 @@ export function WebGPUCmdFuncUpdateBuffer (
     const alignedSize = Math.ceil(logicalSize / 4) * 4;
 
     const nativeDevice = device.nativeDevice!;
-    const source = ArrayBuffer.isView(buffer)
-        ? new Uint8Array(buffer.buffer, buffer.byteOffset, buffer.byteLength)
-        : new Uint8Array(buffer as ArrayBuffer);
-    if (alignedSize === logicalSize && source.byteLength >= alignedSize) {
-        nativeDevice.queue.writeBuffer(gpuBuffer.gpuBuffer!, gpuBuffer.gpuOffset + offset, source, 0, alignedSize);
+    const isView = ArrayBuffer.isView(buffer);
+    const rawBuffer = isView ? buffer.buffer : (buffer as ArrayBuffer);
+    const byteOffset = isView ? buffer.byteOffset : 0;
+    const byteLength = isView ? buffer.byteLength : (buffer as ArrayBuffer).byteLength;
+    if (alignedSize === logicalSize && byteLength >= alignedSize) {
+        nativeDevice.queue.writeBuffer(gpuBuffer.gpuBuffer!, gpuBuffer.gpuOffset + offset, rawBuffer, byteOffset, alignedSize);
         return;
     }
 
     const padded = new Uint8Array(alignedSize);
-    padded.set(source.subarray(0, Math.min(source.byteLength, logicalSize)));
+    padded.set(new Uint8Array(rawBuffer, byteOffset, Math.min(byteLength, logicalSize)));
     nativeDevice.queue.writeBuffer(gpuBuffer.gpuBuffer!, gpuBuffer.gpuOffset + offset, padded, 0, alignedSize);
 }
 
@@ -680,15 +686,20 @@ export function WebGPUCmdFuncCreateTexture (device: WebGPUDevice, gpuTexture: IW
     gpuTexture.gpuTexture = device.nativeDevice!.createTexture(texDescriptor);
 }
 
-export function WebGPUCmdFuncDestroyTexture (gpuTexture: IWebGPUTexture): void {
+export function WebGPUCmdFuncDestroyTexture (gpuTexture: IWebGPUTexture, device?: WebGPUDevice): void {
     if (gpuTexture.gpuTexture) {
-        gpuTexture.gpuTexture.destroy();
+        if (device && typeof device.deferDestroyResource === 'function') {
+            device.deferDestroyResource(gpuTexture.gpuTexture);
+        } else {
+            gpuTexture.gpuTexture.destroy();
+        }
+        gpuTexture.gpuTexture = undefined;
     }
 }
 
 export function WebGPUCmdFuncResizeTexture (device: WebGPUDevice, gpuTexture: IWebGPUTexture): void {
     if (gpuTexture.gpuTexture) {
-        WebGPUCmdFuncDestroyTexture(gpuTexture);
+        WebGPUCmdFuncDestroyTexture(gpuTexture, device);
     }
     WebGPUCmdFuncCreateTexture(device, gpuTexture);
 }

@@ -653,7 +653,46 @@ export class WebGPUDevice extends Device {
         return Promise.resolve(true);
     }
 
+    private readonly _deferredDestroys: { destroy (): void }[] = [];
+    private readonly _deferredLocalUBOPipelines = new WeakSet<object>();
+    private _recordingDepth = 0;
+
+    public setLocalUBODeferred (pipeline: object, enabled: boolean): void {
+        if (enabled) this._deferredLocalUBOPipelines.add(pipeline);
+        else this._deferredLocalUBOPipelines.delete(pipeline);
+    }
+
+    public isLocalUBODeferred (pipeline: object | null | undefined): boolean {
+        return !!pipeline && this._deferredLocalUBOPipelines.has(pipeline);
+    }
+
+    public beginCommandRecording (): void {
+        ++this._recordingDepth;
+    }
+
+    public endCommandRecording (): void {
+        if (this._recordingDepth > 0) --this._recordingDepth;
+        if (this._recordingDepth === 0) this.flushDeferredDestroys();
+    }
+
+    public deferDestroyResource (resource: { destroy (): void }): void {
+        if (this._recordingDepth > 0) {
+            this._deferredDestroys.push(resource);
+        } else {
+            resource.destroy();
+        }
+    }
+
+    public flushDeferredDestroys (): void {
+        const resources = this._deferredDestroys;
+        for (let i = 0; i < resources.length; ++i) {
+            resources[i].destroy();
+        }
+        resources.length = 0;
+    }
+
     public destroy (): void {
+        this.flushDeferredDestroys();
         if (this._queue) {
             this._queue.destroy();
             this._queue = null;
@@ -705,6 +744,7 @@ export class WebGPUDevice extends Device {
         this._numInstances = queue.numInstances;
         this._numTris = queue.numTris;
         queue.clear();
+        this.flushDeferredDestroys();
     }
 
     public createCommandBuffer (info: CommandBufferInfo): CommandBuffer {
