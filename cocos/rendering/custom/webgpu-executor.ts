@@ -36,8 +36,12 @@ import type { WebGPUTextureSampling } from '../webgpu/webgpu-format-utils';
 import { WebGPULocalUniformPool } from '../webgpu/webgpu-local-uniform-pool';
 import { WebGPUPassBindingTable } from '../webgpu/webgpu-pass-binding-table';
 import { WebGPUPipelineCache } from '../webgpu/webgpu-pipeline-cache';
-import { WebGPUResourceTable } from '../webgpu/webgpu-resource-table';
-import type { WebGPUColorAttachmentDesc, WebGPUDepthStencilAttachmentDesc, WebGPUTextureViewOptions } from '../webgpu/webgpu-resource-table';
+import { composeTextureViewOptions, WebGPUResourceTable } from '../webgpu/webgpu-resource-table';
+import type {
+    WebGPUColorAttachmentDesc,
+    WebGPUDepthStencilAttachmentDesc,
+    WebGPUTextureViewOptions,
+} from '../webgpu/webgpu-resource-table';
 import { WebGPUSceneBridge } from '../webgpu/webgpu-scene-bridge';
 import { getRenderArea } from './define';
 import { DescriptorTypeOrder } from './layout-graph';
@@ -309,10 +313,9 @@ export class WebGPUExecutor {
         this.resourceTable.getTexture = (name): GPUTexture | null => getTexture(this._viewRoots.get(name) ?? name);
         this.bridge.getTextureViewByName = (name, options): GPUTextureView | null => {
             const alias = this._viewOptions.get(name);
-            return this.resourceTable.getTextureViewByName(name, alias ? {
-                ...options, ...alias, plane: options?.plane ?? alias.plane,
-                mipLevelCount: options?.role === 'storage' ? 1 : alias.mipLevelCount,
-            } : options);
+            const composed = composeTextureViewOptions(alias, options);
+            return this.resourceTable.getTextureViewByName(name, composed && options?.role === 'storage'
+                ? { ...composed, mipLevelCount: 1 } : composed);
         };
         const evict = (_object: GPUTexture | GPUTextureView | GPUBuffer, uid: number): void => {
             this.passBindingTable.onResourceEvict(uid);
@@ -351,6 +354,7 @@ export class WebGPUExecutor {
         resourceTable.endFrameSweep();
         passBindingTable.endFrameSweep();
         localUniformPool.endFrameSweep();
+        pipelineCache.sweepIdle(300);
         bridge.endFrameSweep();
     }
 
@@ -359,9 +363,19 @@ export class WebGPUExecutor {
         if (native) this.resourceTable.invalidateExternalTexture(name, native);
     }
 
+    public unbindExternalTexture (name: string, texture?: Texture | GPUTexture): void {
+        this.bridge.unbindExternalTexture(name, texture);
+    }
+
+    public removePersistentResource (name: string): void {
+        this.resourceTable.removePersistentTexture(name);
+        this.resourceTable.removePersistentBuffer(name);
+    }
+
     public flushUnused (): void {
         this.resourceTable.flushUnused();
         this.passBindingTable.flushUnused();
+        this.pipelineCache.sweepIdle(0);
     }
 
     public release (): void {
@@ -436,6 +450,8 @@ export class WebGPUExecutor {
                 } else {
                     const framebuffer = renderWindow!.framebuffer;
                     bridge.importExternalTexture(name, isDepthStencil ? framebuffer.depthStencilTexture! : framebuffer.colorTextures[0]!);
+                    const extView = table.getExternalTextureViewOptions(name);
+                    if (extView) viewOptions.set(name, extView);
                 }
                 continue;
             }
@@ -444,6 +460,8 @@ export class WebGPUExecutor {
                 const flag = ResourceFlags.DEPTH_STENCIL_ATTACHMENT;
                 const texture = (desc.flags | plan.resUsedFlags[id]) & flag ? framebuffer.depthStencilTexture : framebuffer.colorTextures[0];
                 bridge.importExternalTexture(name, texture!);
+                const extView = table.getExternalTextureViewOptions(name);
+                if (extView) viewOptions.set(name, extView);
                 continue;
             }
 
@@ -467,6 +485,8 @@ export class WebGPUExecutor {
                     ? graph.value(kind, id).texture : null;
                 if (gfxTexture) {
                     bridge.importExternalTexture(name, gfxTexture);
+                    const extView = table.getExternalTextureViewOptions(name);
+                    if (extView) viewOptions.set(name, extView);
                 } else {
                     const dimension = desc.dimension === ResourceDimension.TEXTURE3D ? '3d' : desc.dimension === ResourceDimension.TEXTURE1D ? '1d' : '2d';
                     const texture = {
@@ -486,23 +506,23 @@ export class WebGPUExecutor {
             const name = graph.getName(id);
             const parent = graph.getName(graph.getParent(id));
             const inherited = viewOptions.get(parent);
-            let options: WebGPUTextureViewOptions;
+            let subOptions: WebGPUTextureViewOptions;
             if (graph.h(ResourceGraphValue.FormatView, id)) {
                 const { format } = graph.value(ResourceGraphValue.FormatView, id);
-                options = { ...inherited, format: textureFormat(format) };
+                subOptions = { format: textureFormat(format) };
             } else {
                 const view = graph.value(ResourceGraphValue.SubresourceView, id);
-                options = {
-                    ...inherited,
-                    format: view.format === Format.UNKNOWN ? inherited?.format : textureFormat(view.format),
-                    baseMipLevel: (inherited?.baseMipLevel ?? 0) + view.indexOrFirstMipLevel,
-                    mipLevelCount: view.numMipLevels || inherited?.mipLevelCount,
-                    baseArrayLayer: (inherited?.baseArrayLayer ?? 0) + view.firstArraySlice,
-                    arrayLayerCount: view.numArraySlices || inherited?.arrayLayerCount,
-                    plane: view.numPlanes ? view.firstPlane : inherited?.plane,
+                subOptions = {
+                    format: view.format === Format.UNKNOWN ? undefined : textureFormat(view.format),
+                    baseMipLevel: view.indexOrFirstMipLevel,
+                    mipLevelCount: view.numMipLevels || undefined,
+                    baseArrayLayer: view.firstArraySlice,
+                    arrayLayerCount: view.numArraySlices || undefined,
+                    plane: view.numPlanes ? view.firstPlane : undefined,
                 };
             }
-            viewOptions.set(name, options);
+            const composed = composeTextureViewOptions(inherited, subOptions);
+            if (composed) viewOptions.set(name, composed);
             this._viewRoots.set(name, this._viewRoots.get(parent) ?? parent);
         }
     }
@@ -687,9 +707,52 @@ export class WebGPUExecutor {
         }
     }
 
+    private _textureBlockSize (format: GPUTextureFormat): [number, number] {
+        if (format.startsWith('astc-')) {
+            const [, w, h] = format.split(/[-x]/, 3);
+            return [Number(w) || 1, Number(h) || 1];
+        }
+        if (/^(bc[1-7]|etc2-|eac-)/.test(format)) return [4, 4];
+        return [1, 1];
+    }
+
+    private _encodeMigrations (encoder: GPUCommandEncoder): void {
+        const migrations = this.resourceTable.consumePendingMigrations();
+        for (let i = 0; i < migrations.length; ++i) {
+            const migration = migrations[i];
+            if (migration.kind === 'buffer') {
+                encoder.copyBufferToBuffer(migration.source, 0, migration.target, 0, migration.size);
+            } else {
+                const { desc, source, target } = migration;
+                const mipCount = desc.mipLevelCount ?? 1;
+                const layers = desc.depthOrArrayLayers ?? 1;
+                const is3D = desc.dimension === '3d';
+                const [bw, bh] = this._textureBlockSize(desc.format);
+                for (let mip = 0; mip < mipCount; ++mip) {
+                    const mipW = Math.max(1, desc.width >> mip);
+                    const mipH = Math.max(1, desc.height >> mip);
+                    encoder.copyTextureToTexture(
+                        { texture: source, mipLevel: mip, aspect: 'all' },
+                        { texture: target, mipLevel: mip, aspect: 'all' },
+                        {
+                            width: Math.ceil(mipW / bw) * bw,
+                            height: Math.ceil(mipH / bh) * bh,
+                            depthOrArrayLayers: is3D ? Math.max(1, layers >> mip) : layers,
+                        },
+                    );
+                }
+            }
+            this._transientResources.push({ destroy: () => this.resourceTable.destroyMigratedResource(migration) });
+        }
+    }
+
     private _encode (rg: RenderGraph, encoder: GPUCommandEncoder): void {
+        this._encodeMigrations(encoder);
         const { plan, recorder } = this;
         let render: GPURenderPassEncoder | null = null;
+        let currentTarget: ReturnType<WebGPUResourceTable['buildRenderPassDescriptor']> | null = null;
+        let currentColorNames: string[] = [];
+        let currentDepthName: string | null = null;
         let step = -1;
         let width = 0;
         let height = 0;
@@ -704,19 +767,25 @@ export class WebGPUExecutor {
                     ++step;
                     let last = i;
                     while (!(plan.mergeFlags[last] & WebGPUPassMergeFlag.NEED_END)) ++last;
-                    const target = this._rasterTarget(pass, rg.value(RenderGraphValue.RasterPass, plan.topPassVerts[last]), step, rg.getName(id));
-                    ({ width, height } = target);
+                    const built = this._rasterTarget(pass, rg.value(RenderGraphValue.RasterPass, plan.topPassVerts[last]), step, rg.getName(id));
+                    currentTarget = built.result;
+                    currentColorNames = built.colorNames;
+                    currentDepthName = built.depthName;
+                    ({ width, height } = currentTarget);
                     const clear = isPartialViewport(pass.viewport, width, height)
                         && Array.from(pass.rasterViews.values()).some((view) => view.loadOp === LoadOp.CLEAR)
-                        ? this.builtinQuads.preparePartialClear(target, this._renderArea(pass.viewport, width, height)) : null;
-                    render = encoder.beginRenderPass(target.descriptor);
-                    recorder.beginRenderPass(render, target.targetSignature);
+                        ? this.builtinQuads.preparePartialClear(currentTarget, this._renderArea(pass.viewport, width, height)) : null;
+                    render = encoder.beginRenderPass(currentTarget.descriptor);
+                    recorder.beginRenderPass(render, currentTarget.targetSignature);
                     if (clear) recorder.recordPartialClear(clear);
                 }
-                this._recordRaster(rg, id, pass.viewport, width, height, pass.showStatistics);
+                this._recordRaster(rg, id, pass.viewport, width, height, pass.showStatistics, currentTarget!, currentColorNames, currentDepthName);
                 if (flags & WebGPUPassMergeFlag.NEED_END) {
                     render!.end();
                     render = null;
+                    currentTarget = null;
+                    currentColorNames = [];
+                    currentDepthName = null;
                 }
                 break;
             }
@@ -746,9 +815,15 @@ export class WebGPUExecutor {
         }
     }
 
-    private _rasterTarget (first: RasterPass, last: RasterPass, step: number, label: string): ReturnType<WebGPUResourceTable['buildRenderPassDescriptor']> {
+    private _rasterTarget (first: RasterPass, last: RasterPass, step: number, label: string): {
+        result: ReturnType<WebGPUResourceTable['buildRenderPassDescriptor']>;
+        colorNames: string[];
+        depthName: string | null;
+    } {
         const colors: WebGPUColorAttachmentDesc[] = [];
+        const colorNames: string[] = [];
         let depth: WebGPUDepthStencilAttachmentDesc | undefined;
+        let depthName: string | null = null;
         const resolves = new Map<string, string>();
         const sg = first.subpassGraph;
         for (let s = 0; s < sg.nv(); ++s) {
@@ -769,6 +844,7 @@ export class WebGPUExecutor {
             const load = (aspect: ClearFlagBit): GPULoadOp => (discard || (loadOp === LoadOp.CLEAR && !!(clearFlags & aspect)) ? 'clear' : 'load');
             if (view.attachmentType === AttachmentType.DEPTH_STENCIL) {
                 const readOnly = view.accessType === AccessType.READ;
+                depthName = name;
                 depth = {
                     texture, viewOptions, isTransientLastUse, depthReadOnly: readOnly, stencilReadOnly: readOnly,
                     depthLoadOp: load(ClearFlagBit.DEPTH), depthStoreOp: storeOp,
@@ -778,6 +854,7 @@ export class WebGPUExecutor {
                 };
             } else if (view.attachmentType === AttachmentType.RENDER_TARGET) {
                 const resolve = resolves.get(name);
+                colorNames.push(name);
                 colors.push({
                     texture, viewOptions, isTransientLastUse, storeOp, loadOp: load(ClearFlagBit.COLOR),
                     clearValue: { r: clearColor.x, g: clearColor.y, b: clearColor.z, a: clearColor.w },
@@ -787,7 +864,7 @@ export class WebGPUExecutor {
                 });
             }
         }
-        return this.resourceTable.buildRenderPassDescriptor(colors, depth, label);
+        return { result: this.resourceTable.buildRenderPassDescriptor(colors, depth, label), colorNames, depthName };
     }
 
     private _transientLastUse (name: string, step: number): boolean {
@@ -816,6 +893,7 @@ export class WebGPUExecutor {
 
     private _recordRaster (
         rg: RenderGraph, id: number, inheritedViewport: Readonly<Viewport> | undefined, width: number, height: number, showStatistics: boolean,
+        target: ReturnType<WebGPUResourceTable['buildRenderPassDescriptor']>, colorNames: readonly string[], depthName: string | null,
     ): void {
         const { recorder } = this;
         let viewport = inheritedViewport && hasViewport(inheritedViewport) ? inheritedViewport : undefined;
@@ -837,12 +915,47 @@ export class WebGPUExecutor {
             switch (rg.w(child)) {
             case RenderGraphValue.Queue:
             case RenderGraphValue.RasterSubpass:
-                this._recordRaster(rg, child, viewport, width, height, showStatistics);
+                this._recordRaster(rg, child, viewport, width, height, showStatistics, target, colorNames, depthName);
                 break;
             case RenderGraphValue.Viewport:
                 viewport = rg.value(RenderGraphValue.Viewport, child);
                 this._setViewport(viewport, width, height);
                 break;
+            case RenderGraphValue.Clear: {
+                const views = rg.value(RenderGraphValue.Clear, child);
+                const clearMask = colorNames.map(() => false);
+                const clearColors: (readonly [number, number, number, number] | null)[] = colorNames.map(() => null);
+                let clearDepth = false;
+                let depthValue = 1;
+                let clearStencil = false;
+                let stencilValue = 0;
+                for (let c = 0; c < views.length; ++c) {
+                    const cv = views[c];
+                    const colorIdx = colorNames.indexOf(cv.slotName);
+                    if (colorIdx >= 0 && (cv.clearFlags & ClearFlagBit.COLOR)) {
+                        clearMask[colorIdx] = true;
+                        clearColors[colorIdx] = [cv.clearColor.x, cv.clearColor.y, cv.clearColor.z, cv.clearColor.w];
+                    }
+                    if (depthName && cv.slotName === depthName) {
+                        if (cv.clearFlags & ClearFlagBit.DEPTH) {
+                            clearDepth = true;
+                            depthValue = cv.clearColor.x;
+                        }
+                        if (cv.clearFlags & ClearFlagBit.STENCIL) {
+                            clearStencil = true;
+                            stencilValue = cv.clearColor.y;
+                        }
+                    }
+                }
+                const clear = this.builtinQuads.prepareTargetClear(
+                    target, this._renderArea(viewport, width, height), clearMask, clearColors, clearDepth, depthValue, clearStencil, stencilValue,
+                );
+                if (clear) {
+                    recorder.recordPartialClear(clear);
+                    this._setViewport(viewport, width, height);
+                }
+                break;
+            }
             case RenderGraphValue.Scene: {
                 const scene = rg.value(RenderGraphValue.Scene, child);
                 const camera = scene.light.probe?.camera ?? scene.camera;
@@ -942,19 +1055,37 @@ export class WebGPUExecutor {
         const dstBaseLayer = dstView?.baseArrayLayer ?? 0;
         const levels = Math.min(mipLevels, (srcView?.mipLevelCount ?? src.mipLevelCount - srcBaseMip) - srcMip,
             (dstView?.mipLevelCount ?? dst.mipLevelCount - dstBaseMip) - dstMip);
-        const plane = (texture: GPUTexture, index: number): GPUTextureAspect => (hasStencilFormat(texture.format) && texture.format !== 'stencil8'
-            ? index ? 'stencil-only' : 'depth-only' : 'all');
+        const validateCopyAspect = (texture: GPUTexture, pairPlane: number, viewPlane?: number): GPUTextureAspect => {
+            if (hasStencilFormat(texture.format) && texture.format !== 'stencil8') {
+                if (aspect && aspect !== 'all') {
+                    throw new Error(`WebGPU copyTextureToTexture requires aspect 'all' for combined depth-stencil format ${texture.format}`);
+                }
+                if (viewPlane !== undefined || pairPlane > 0) {
+                    throw new Error(`WebGPU copyTextureToTexture does not support single-plane copy for combined depth-stencil format ${texture.format}`);
+                }
+                return 'all';
+            }
+            return aspect ?? 'all';
+        };
+        const srcAspect = validateCopyAspect(src, srcPlane, srcView?.plane);
+        const dstAspect = validateCopyAspect(dst, dstPlane, dstView?.plane);
+        const [bw, bh] = this._textureBlockSize(src.format);
         for (let i = 0; i < levels; ++i) {
             const sm = srcBaseMip + srcMip + i;
             const dm = dstBaseMip + dstMip + i;
             const scale = (size: number, mip: number): number => Math.max(1, size >> mip);
             const srcLayers = srcView?.arrayLayerCount ?? scale(src.depthOrArrayLayers, src.dimension === '3d' ? sm : 0) - srcBaseLayer;
             const dstLayers = dstView?.arrayLayerCount ?? scale(dst.depthOrArrayLayers, dst.dimension === '3d' ? dm : 0) - dstBaseLayer;
+            const copyW = Math.min(scale(src.width, sm), scale(dst.width, dm));
+            const copyH = Math.min(scale(src.height, sm), scale(dst.height, dm));
             encoder.copyTextureToTexture(
-                { texture: src, mipLevel: sm, origin: { z: srcBaseLayer + srcLayer }, aspect: aspect ?? plane(src, srcView?.plane ?? srcPlane) },
-                { texture: dst, mipLevel: dm, origin: { z: dstBaseLayer + dstLayer }, aspect: aspect ?? plane(dst, dstView?.plane ?? dstPlane) },
-                { width: Math.min(scale(src.width, sm), scale(dst.width, dm)), height: Math.min(scale(src.height, sm), scale(dst.height, dm)),
-                    depthOrArrayLayers: Math.min(numSlices, srcLayers - srcLayer, dstLayers - dstLayer) },
+                { texture: src, mipLevel: sm, origin: { z: srcBaseLayer + srcLayer }, aspect: srcAspect },
+                { texture: dst, mipLevel: dm, origin: { z: dstBaseLayer + dstLayer }, aspect: dstAspect },
+                {
+                    width: Math.ceil(copyW / bw) * bw,
+                    height: Math.ceil(copyH / bh) * bh,
+                    depthOrArrayLayers: Math.min(numSlices, srcLayers - srcLayer, dstLayers - dstLayer),
+                },
             );
         }
     }
@@ -1179,8 +1310,23 @@ export class WebGPUGraphCompilerPlan {
             if (!alive) return false;
             for (let i = pass.copyPairs.length - 1; i >= 0; --i) {
                 const p = pass.copyPairs[i];
-                if (p.mipLevels === INVALID_ID && p.numSlices === INVALID_ID && !p.targetMostDetailedMip
-                    && !p.targetFirstSlice && !p.targetPlaneSlice) this._setNeeded(resGraph, p.target, 0);
+                if (p.mipLevels === INVALID_ID && p.numSlices === INVALID_ID
+                    && !p.sourceMostDetailedMip && !p.sourceFirstSlice && !p.sourcePlaneSlice
+                    && !p.targetMostDetailedMip && !p.targetFirstSlice && !p.targetPlaneSlice) {
+                    const srcId = resGraph.find(p.source);
+                    const dstId = resGraph.find(p.target);
+                    if (srcId !== INVALID_ID && dstId !== INVALID_ID) {
+                        const srcDesc = resGraph.getDesc(srcId);
+                        const dstDesc = resGraph.getDesc(dstId);
+                        const fullOverwrite = srcDesc.dimension === dstDesc.dimension
+                            && srcDesc.width >= dstDesc.width
+                            && (srcDesc.dimension === ResourceDimension.BUFFER
+                                || (srcDesc.height >= dstDesc.height
+                                    && srcDesc.depthOrArraySize >= dstDesc.depthOrArraySize
+                                    && srcDesc.mipLevels >= dstDesc.mipLevels));
+                        if (fullOverwrite) this._setNeeded(resGraph, p.target, 0);
+                    }
+                }
                 this._setNeeded(resGraph, p.source, 1);
             }
             for (let i = pass.uploadPairs.length - 1; i >= 0; --i) {

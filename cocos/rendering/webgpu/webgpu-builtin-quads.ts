@@ -150,6 +150,48 @@ export class WebGPUBuiltinQuads {
         return { pipeline, bindGroup: uniform.bindGroup, area: { ...area }, width, height, stencilRef: stencil ? (attachment.stencilClearValue ?? 0) & 0xFF : null };
     }
 
+    // 在 RenderPass 内部按命令顺序清除指定 MRT 目标和/或深度模板（支持全视口与局部视口）。
+    public prepareTargetClear (
+        target: WebGPURenderPassBuildResult,
+        area: RenderArea,
+        colors: readonly boolean[],
+        colorValues: readonly (readonly [number, number, number, number] | null | undefined)[],
+        depth = false,
+        depthValue = 1,
+        stencil = false,
+        stencilValue = 0,
+    ): WebGPUPartialClear | null {
+        const { width, height, targetSignature } = target;
+        if (!(depth || stencil || colors.includes(true))) return null;
+        if (Math.trunc(area.width) <= 0 || Math.trunc(area.height) <= 0) return null;
+
+        const { colorFormats } = targetSignature;
+        const values = new ArrayBuffer(16 * (1 + colorFormats.length));
+        const floats = new Float32Array(values);
+        for (let i = 0; i < colorFormats.length; ++i) {
+            if (!colors[i]) continue;
+            const color = colorValues[i];
+            if (color) {
+                const type = clearComponent(colorFormats[i]);
+                const data = type === 'f32' ? floats : type === 'i32' ? new Int32Array(values) : new Uint32Array(values);
+                data.set(color, 4 * (1 + i));
+            }
+        }
+        if (depth) floats[0] = depthValue;
+
+        const pipeline = this._getClearPipeline(targetSignature, colors, depth, stencil);
+        const index = this._clearCursor++;
+        let uniform = this._clearUniforms[index];
+        if (!uniform || uniform.buffer.size < values.byteLength) {
+            uniform?.buffer.destroy();
+            const buffer = this._device.createBuffer({ size: values.byteLength, usage: GPU_BUF_UNIFORM | GPU_BUF_COPY_DST });
+            const bindGroup = this._device.createBindGroup({ layout: this._clearBindGroupLayout, entries: [{ binding: 0, resource: { buffer } }] });
+            uniform = this._clearUniforms[index] = { buffer, bindGroup };
+        }
+        this._device.queue.writeBuffer(uniform.buffer, 0, values);
+        return { pipeline, bindGroup: uniform.bindGroup, area: { ...area }, width, height, stencilRef: stencil ? stencilValue & 0xFF : null };
+    }
+
     public drawPartialClear (pass: GPURenderPassEncoder, clear: WebGPUPartialClear): void {
         const { x, y, width, height } = clear.area;
         pass.setViewport(0, 0, clear.width, clear.height, 0, 1);

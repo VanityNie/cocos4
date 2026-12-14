@@ -106,6 +106,8 @@ export class WebGPUFramePool {
     public readonly resolvePairs = new RecyclePool(() => new ResolvePair(), 16);
     public readonly colors = new RecyclePool(() => new Color(), 16);
     public readonly samplerInfos = new RecyclePool(() => new SamplerInfo(), 16);
+    private readonly _pipeline: WebGPUPipeline;
+    private _nodeSetter: WebGPUSetter | null = null;
 
     /** Pooled clear color for pass/view setup, same role as WebPipeline's pipelinePool.createColor. */
     public createColor (x = 0, y = 0, z = 0, w = 0): Color {
@@ -134,12 +136,22 @@ export class WebGPUFramePool {
     }
 
     constructor (pipeline: WebGPUPipeline) {
+        this._pipeline = pipeline;
         this.renderPassBuilders = new WebGPUBuilderPool((vertID) => new WebGPURenderPassBuilder(pipeline, vertID));
         this.renderSubpassBuilders = new WebGPUBuilderPool((vertID) => new WebGPURenderSubpassBuilder(pipeline, vertID));
         this.renderQueueBuilders = new WebGPUBuilderPool((vertID) => new WebGPURenderQueueBuilder(pipeline, vertID));
         this.sceneBuilders = new WebGPUBuilderPool((vertID) => new WebGPUSceneBuilder(pipeline, vertID));
         this.computePassBuilders = new WebGPUBuilderPool((vertID) => new WebGPUComputePassBuilder(pipeline, vertID));
         this.computeQueueBuilders = new WebGPUBuilderPool((vertID) => new WebGPUComputeQueueBuilder(pipeline, vertID));
+    }
+
+    public acquireNodeSetter (vertID: number): WebGPUSetter {
+        if (!this._nodeSetter) {
+            this._nodeSetter = new WebGPUSetter(this._pipeline, vertID);
+        } else {
+            this._nodeSetter.reset(vertID);
+        }
+        return this._nodeSetter;
     }
 
     /** Resets pooled graph objects and rewinds every cursor at the start of each frame. */
@@ -155,6 +167,15 @@ export class WebGPUFramePool {
         this.resolvePairs.reset();
         this.colors.reset();
         this.samplerInfos.reset();
+    }
+
+    public destroy (): void {
+        this.beginFrame();
+        this.viewports.destroy();
+        this.resolvePairs.destroy();
+        this.colors.destroy();
+        this.samplerInfos.destroy();
+        this._nodeSetter = null;
     }
 }
 
@@ -315,29 +336,41 @@ export class WebGPURenderQueueBuilder extends WebGPUSetter implements RenderQueu
             !DEBUG,
             this._vertID,
         );
+        const sceneBuilder = this._pipeline.framePool.sceneBuilders.acquire(sceneId);
+        const layoutName = this.getParentLayout();
         if (!(sceneFlags & SceneFlags.NON_BUILTIN)) {
-            const layoutName = this.getParentLayout();
             setCameraUBOValues(
-                this,
+                sceneBuilder,
                 camera,
                 this._pipeline.pipelineSceneData,
                 scene || camera.scene,
                 layoutName,
             );
-            if (light && light.type !== LightType.DIRECTIONAL) setShadowUBOLightView(this, camera, light, 0, layoutName);
-            else if (!(sceneFlags & SceneFlags.SHADOW_CASTER)) setShadowUBOView(this, camera, layoutName);
+            if (light && light.type !== LightType.DIRECTIONAL) setShadowUBOLightView(sceneBuilder, camera, light, 0, layoutName);
+            else if (!(sceneFlags & SceneFlags.SHADOW_CASTER)) setShadowUBOView(sceneBuilder, camera, layoutName);
         }
         const passOrSubpassId = graph.getParent(this._vertID);
         if (sceneFlags & SceneFlags.UI) {
-            const uiQueue = pool.createRenderQueue(QueueHint.RENDER_TRANSPARENT);
+            const parentLayoutId = this._lg.locateChild(0xFFFFFFFF, layoutName);
+            const uiPhaseId = parentLayoutId !== 0xFFFFFFFF ? this._lg.locateChild(parentLayoutId, 'default') : 0xFFFFFFFF;
+            const uiQueue = pool.createRenderQueue(QueueHint.RENDER_TRANSPARENT, uiPhaseId);
+            const uiQueueData = pool.createRenderData();
             const queueId = graph.addVertex<RenderGraphValue.Queue>(
                 RenderGraphValue.Queue,
                 uiQueue,
                 'UI Queue',
                 'default',
-                this._data,
+                uiQueueData,
                 !DEBUG,
                 passOrSubpassId,
+            );
+            const uiSetter = this._pipeline.framePool.acquireNodeSetter(queueId);
+            setCameraUBOValues(
+                uiSetter,
+                camera,
+                this._pipeline.pipelineSceneData,
+                scene || camera.scene,
+                layoutName,
             );
             graph.addVertex<RenderGraphValue.Blit>(
                 RenderGraphValue.Blit,
@@ -352,12 +385,12 @@ export class WebGPURenderQueueBuilder extends WebGPUSetter implements RenderQueu
         if (sceneFlags & SceneFlags.PROFILER) {
             this.addProfiler(camera);
         }
-        return this._pipeline.framePool.sceneBuilders.acquire(sceneId);
+        return sceneBuilder;
     }
 
     public addFullscreenQuad (material: Material, passID: number, sceneFlags = SceneFlags.NONE, name = 'Quad'): void {
         const pool = this._pipeline.framePool.graphObjects;
-        this._pipeline.renderGraph.addVertex<RenderGraphValue.Blit>(
+        const blitId = this._pipeline.renderGraph.addVertex<RenderGraphValue.Blit>(
             RenderGraphValue.Blit,
             pool.createBlit(material, passID, sceneFlags, null),
             name,
@@ -368,21 +401,22 @@ export class WebGPURenderQueueBuilder extends WebGPUSetter implements RenderQueu
         );
         const layoutName = this.getParentLayout();
         const scene: Scene | null = cclegacy.director.getScene();
+        const blitSetter = this._pipeline.framePool.acquireNodeSetter(blitId);
         setCameraUBOValues(
-            this,
+            blitSetter,
             null,
             this._pipeline.pipelineSceneData,
             scene ? scene.renderScene : null,
             layoutName,
         );
         if (!(sceneFlags & SceneFlags.SHADOW_CASTER)) {
-            setShadowUBOView(this, null, layoutName);
+            setShadowUBOView(blitSetter, null, layoutName);
         }
     }
 
     public addCameraQuad (camera: Camera, material: Material, passID: number, sceneFlags = SceneFlags.NONE): void {
         const pool = this._pipeline.framePool.graphObjects;
-        this._pipeline.renderGraph.addVertex<RenderGraphValue.Blit>(
+        const blitId = this._pipeline.renderGraph.addVertex<RenderGraphValue.Blit>(
             RenderGraphValue.Blit,
             pool.createBlit(material, passID, sceneFlags, camera),
             'CameraQuad',
@@ -393,15 +427,16 @@ export class WebGPURenderQueueBuilder extends WebGPUSetter implements RenderQueu
         );
         const layoutName = this.getParentLayout();
         const scene: Scene | null = cclegacy.director.getScene();
+        const blitSetter = this._pipeline.framePool.acquireNodeSetter(blitId);
         setCameraUBOValues(
-            this,
+            blitSetter,
             camera,
             this._pipeline.pipelineSceneData,
             camera.scene || (scene ? scene.renderScene : null),
             layoutName,
         );
         if (!(sceneFlags & SceneFlags.SHADOW_CASTER)) {
-            setShadowUBOView(this, camera, layoutName);
+            setShadowUBOView(blitSetter, camera, layoutName);
         }
     }
 
@@ -411,7 +446,7 @@ export class WebGPURenderQueueBuilder extends WebGPUSetter implements RenderQueu
         for (const model of models) {
             blit.models.push(model);
         }
-        this._pipeline.renderGraph.addVertex<RenderGraphValue.Blit>(
+        const blitId = this._pipeline.renderGraph.addVertex<RenderGraphValue.Blit>(
             RenderGraphValue.Blit,
             blit,
             'Draw3D',
@@ -422,34 +457,37 @@ export class WebGPURenderQueueBuilder extends WebGPUSetter implements RenderQueu
         );
         if (!(sceneFlags & SceneFlags.NON_BUILTIN)) {
             const layoutName = this.getParentLayout();
+            const blitSetter = this._pipeline.framePool.acquireNodeSetter(blitId);
             setCameraUBOValues(
-                this,
+                blitSetter,
                 camera,
                 this._pipeline.pipelineSceneData,
                 camera.scene,
                 layoutName,
             );
-            if (!(sceneFlags & SceneFlags.SHADOW_CASTER)) setShadowUBOView(this, camera, layoutName);
+            if (!(sceneFlags & SceneFlags.SHADOW_CASTER)) setShadowUBOView(blitSetter, camera, layoutName);
         }
     }
 
     public addDraw2D (camera: Camera): void {
+        const pool = this._pipeline.framePool.graphObjects;
+        const blitId = this._pipeline.renderGraph.addVertex<RenderGraphValue.Blit>(
+            RenderGraphValue.Blit,
+            pool.createBlit(emptyMaterial, this._pipeline.renderGraph.N, SceneFlags.NONE, camera, BlitType.DRAW_2D),
+            'Draw2D',
+            '',
+            pool.createRenderData(),
+            !DEBUG,
+            this._vertID,
+        );
         const layoutName = this.getParentLayout();
+        const blitSetter = this._pipeline.framePool.acquireNodeSetter(blitId);
         setCameraUBOValues(
-            this,
+            blitSetter,
             camera,
             this._pipeline.pipelineSceneData,
             camera.scene,
             layoutName,
-        );
-        this._pipeline.renderGraph.addVertex<RenderGraphValue.Blit>(
-            RenderGraphValue.Blit,
-            this._pipeline.framePool.graphObjects.createBlit(emptyMaterial, this._pipeline.renderGraph.N, SceneFlags.NONE, camera, BlitType.DRAW_2D),
-            'Draw2D',
-            '',
-            emptyRenderData,
-            !DEBUG,
-            this._vertID,
         );
     }
 
