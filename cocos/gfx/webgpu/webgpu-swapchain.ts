@@ -174,6 +174,7 @@ export class WebGPUSwapchain extends Swapchain {
             const gpuConfig: GPUCanvasConfiguration = {
                 device: nativeDevice,
                 format: swapchainFormat,
+                usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_DST,
                 alphaMode: 'opaque',
             };
             device.gpuConfig = gpuConfig;
