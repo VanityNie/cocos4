@@ -135,6 +135,7 @@ export interface WebGPUSceneBridgeInit {
     readonly capabilities?: WebGPUCapabilities;
     readonly float32Filterable?: boolean;
     readonly samplerBindingOffset?: number;
+    readonly memoryStatus?: { textureSize: number; bufferSize: number } | null;
 }
 
 export interface WebGPUExtractedDrawInfo {
@@ -381,6 +382,7 @@ export class WebGPUSceneBridge
     public readonly float32Filterable: boolean;
 
     private readonly _context: GPUCanvasContext | null;
+    private readonly _memoryStatus: { textureSize: number; bufferSize: number } | null;
     private readonly _layoutGraph: LayoutGraphData;
     private readonly _resourceGraph: ResourceGraph;
     private readonly _samplerBindingOffset: number;
@@ -410,7 +412,6 @@ export class WebGPUSceneBridge
     private readonly _defaultViews = new Map<string, GPUTextureView>();
     private _defaultStorageBuffer: GPUBuffer | null = null;
 
-    private readonly _externalTrackedTextures = new Map<string, GPUTexture>();
     private _unwrappedTextureViews = new WeakMap<GPUTexture, UnwrappedTextureViewEntry[]>();
     private readonly _graphicsProgramCache = new WeakMap<object, WebGPUGraphicsProgramDesc>();
     private readonly _computeProgramCache = new WeakMap<object, WebGPUComputeProgramDesc>();
@@ -419,6 +420,7 @@ export class WebGPUSceneBridge
     constructor (init: WebGPUSceneBridgeInit) {
         this.device = init.device;
         this._context = init.context ?? null;
+        this._memoryStatus = init.memoryStatus ?? null;
         this._layoutGraph = init.layoutGraph;
         this._resourceGraph = init.resourceGraph;
         this._samplerBindingOffset = init.samplerBindingOffset ?? DEFAULT_SAMPLER_BINDING_OFFSET;
@@ -441,6 +443,7 @@ export class WebGPUSceneBridge
         return new WebGPUSceneBridge({
             device: raw.nativeDevice,
             context: raw.context ?? null,
+            memoryStatus: gfxDevice.memoryStatus,
             layoutGraph,
             resourceGraph,
             samplerBindingOffset,
@@ -493,11 +496,18 @@ export class WebGPUSceneBridge
     // Per-node external texture imports (Swapchain color, Swapchain depth, External)
     // -------------------------------------------------------------------------
 
+    public onMemoryDelta (kind: 'texture' | 'buffer', deltaBytes: number): void {
+        const status = this._memoryStatus;
+        if (!status || !deltaBytes) return;
+        if (kind === 'texture') status.textureSize = Math.max(0, status.textureSize + deltaBytes);
+        else status.bufferSize = Math.max(0, status.bufferSize + deltaBytes);
+    }
+
     public importSwapchainColor (name: string): GPUTexture | null {
         if (!this._context || !this._resourceTable) return null;
         const currTex = this._context.getCurrentTexture();
         if (!currTex) return null;
-        this._importAndTrackExternal(name, currTex);
+        this._resourceTable.importTexture(name, currTex);
         return currTex;
     }
 
@@ -505,7 +515,7 @@ export class WebGPUSceneBridge
         if (!this._resourceTable) return null;
         const depthTex = this.unwrapTexture(swapchain.depthStencilTexture);
         if (!depthTex) return null;
-        this._importAndTrackExternal(name, depthTex);
+        this._resourceTable.importTexture(name, depthTex);
         return depthTex;
     }
 
@@ -513,18 +523,39 @@ export class WebGPUSceneBridge
         if (!this._resourceTable) return null;
         const nativeTex = this.unwrapTexture(gfxTexture);
         if (!nativeTex) return null;
-        this._importAndTrackExternal(name, nativeTex);
+        const viewOptions = this._extractGfxTextureViewOptions(gfxTexture);
+        this._resourceTable.importTexture(name, nativeTex, viewOptions);
         return nativeTex;
     }
 
-    private _importAndTrackExternal (name: string, currTex: GPUTexture): void {
-        const table = this._resourceTable!;
-        const prevTex = this._externalTrackedTextures.get(name);
-        if (prevTex && prevTex !== currTex) {
-            table.invalidateExternalTexture(name, prevTex);
-        }
-        table.importTexture(name, currTex);
-        this._externalTrackedTextures.set(name, currTex);
+    public unbindExternalTexture (name: string, gfxTexture?: Texture | GPUTexture): void {
+        if (!this._resourceTable) return;
+        const nativeTex = gfxTexture ? (this.unwrapTexture(gfxTexture) ?? undefined) : undefined;
+        this._resourceTable.unbindExternalTexture(name, nativeTex);
+    }
+
+    private _extractGfxTextureViewOptions (gfxTexture: Texture | GPUTexture): WebGPUTextureViewOptions | undefined {
+        if (!('viewInfo' in gfxTexture) || !gfxTexture.viewInfo) return undefined;
+        const { viewInfo, info, isTextureView } = gfxTexture;
+        const basePlane = viewInfo.basePlane ?? 0;
+        const hasSubrange = isTextureView
+            || viewInfo.baseLevel > 0
+            || viewInfo.baseLayer > 0
+            || basePlane > 0
+            || viewInfo.levelCount !== info.levelCount
+            || viewInfo.layerCount !== info.layerCount
+            || viewInfo.format !== info.format
+            || viewInfo.type !== info.type;
+        if (!hasSubrange) return undefined;
+        return {
+            format: viewInfo.format !== info.format ? (gfxFormatToGPUTextureFormat(viewInfo.format) ?? undefined) : undefined,
+            dimension: viewInfo.type !== info.type ? gfxTextureTypeToGPUViewDimension(viewInfo.type) : undefined,
+            baseMipLevel: viewInfo.baseLevel,
+            mipLevelCount: viewInfo.levelCount,
+            baseArrayLayer: viewInfo.baseLayer,
+            arrayLayerCount: viewInfo.layerCount,
+            plane: basePlane > 0 ? basePlane : undefined,
+        };
     }
 
     // -------------------------------------------------------------------------
@@ -1514,7 +1545,6 @@ export class WebGPUSceneBridge
         this._programLayouts.clear();
         this._programLayoutsWithOverrides.clear();
         this._samplerPool.clear();
-        this._externalTrackedTextures.clear();
         this._unwrappedTextureViews = new WeakMap();
         this._emptySetInfo = null;
         this._resourceTable = null;
