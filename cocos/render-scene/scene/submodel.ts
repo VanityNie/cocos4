@@ -27,6 +27,7 @@ import { RenderingSubMesh } from '../../asset/assets/rendering-sub-mesh';
 import { RenderPriority,
     INST_MAT_WORLD, INST_SH,
     UBOSHEnum } from '../../rendering/define';
+import type { Model } from './model';
 import { BatchingSchemes, IMacroPatch, Pass } from '../core/pass';
 import { DescriptorSet, DescriptorSetInfo, Device, InputAssembler, Texture,
     Sampler, Shader, deviceManager,
@@ -59,6 +60,8 @@ export class SubModel {
     protected _inputAssembler: InputAssembler | null = null;
     /** @engineInternal Pending stream-zero data for the next use of the standalone geometry. */
     public declare pendingVertexData?: Uint8Array | null;
+    /** @engineInternal Owning Model of this SubModel. */
+    public owner: Model | null = null;
     protected _descriptorSet: DescriptorSet | null = null;
     protected _worldBoundDescriptorSet: DescriptorSet | null = null;
     protected _instancedAttributeBlock: IInstancedAttributeBlock = { buffer: null!, views: [], attributes: [] };
@@ -272,6 +275,7 @@ export class SubModel {
 
         this._passes = null;
         this._shaders = null;
+        this.owner = null;
     }
 
     /**
