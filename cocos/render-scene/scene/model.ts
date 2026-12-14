@@ -32,7 +32,7 @@ import { Layers } from '../../scene-graph/layers';
 import { RenderScene } from '../core/render-scene';
 import { Texture2D } from '../../asset/assets/texture-2d';
 import { SubModel } from './submodel';
-import { IMacroPatch } from '../core/pass';
+import { BatchingSchemes, IMacroPatch } from '../core/pass';
 import { approx, Mat4, Vec3, Vec4, geometry, cclegacy, EPSILON, v3, v4 } from '../../core';
 import { Attribute, DescriptorSet, Device, Buffer, BufferInfo,
     BufferUsageBit, MemoryUsageBit, Filter, Address, SamplerInfo, deviceManager, Texture } from '../../gfx';
@@ -152,7 +152,34 @@ export class Model {
      * @zh 获取模型的 ubo 缓冲
      */
     get localBuffer (): Buffer | null {
+        if (!this._localBuffer && this._inited && this._device) {
+            this._createLocalBuffer();
+            for (let i = 0; i < this._subModels.length; i++) {
+                this._updateLocalDescriptors(i, this._subModels[i].descriptorSet);
+            }
+        }
         return this._localBuffer;
+    }
+
+    /**
+     * @engineInternal
+     */
+    public get peekLocalBuffer (): Buffer | null {
+        return this._localBuffer;
+    }
+
+    /**
+     * @engineInternal
+     */
+    get localDataUpdated (): boolean {
+        return this._localDataUpdated;
+    }
+
+    /**
+     * @engineInternal
+     */
+    get localDataVersion (): number {
+        return this._localDataVersion;
     }
 
     /**
@@ -470,6 +497,8 @@ export class Model {
      * @zh 本地 ubo 数据是否修改过
      */
     protected _localDataUpdated = true;
+    protected _localDataVersion = 0;
+    protected _localBufferVersion = -1;
 
     /**
      * @en Local ubo data
@@ -720,8 +749,9 @@ export class Model {
         const shadows = this.node.scene.globals.shadows;
         const forceUpdateUBO = shadows.enabled && shadows.type === ShadowType.Planar;
 
-        if (!this._localDataUpdated) { return; }
-        this._localDataUpdated = false;
+        const defer = this._isLocalUBODeferred();
+        const needsLocalBufferSync = !defer && (!this._localBuffer || this._localBufferVersion !== this._localDataVersion);
+        if (!this._localDataUpdated && !needsLocalBufferSync) { return; }
 
         const worldMatrix = this.transform._mat;
         let hasNonInstancingPass = false;
@@ -730,18 +760,58 @@ export class Model {
             const idx = subModel.instancedWorldMatrixIndex;
             if (idx >= 0) {
                 subModel.updateInstancedWorldMatrix(worldMatrix, idx);
+                if (!hasNonInstancingPass) {
+                    const passes = subModel.passes;
+                    for (let p = 0; p < passes.length; p++) {
+                        if (passes[p].batchingScheme !== BatchingSchemes.INSTANCING) {
+                            hasNonInstancingPass = true;
+                            break;
+                        }
+                    }
+                }
             } else {
                 hasNonInstancingPass = true;
             }
         }
-        if ((hasNonInstancingPass || forceUpdateUBO) && this._localBuffer) {
-            Mat4.toArray(this._localData, worldMatrix, UBOLocalEnum.MAT_WORLD_OFFSET);
+        if (hasNonInstancingPass || forceUpdateUBO || this._localBuffer) {
+            if (!defer) this.flushLocalBuffer();
+        } else {
+            this._localDataUpdated = false;
+        }
+    }
 
-            Mat4.invert(m4_1, worldMatrix);
-            Mat4.transpose(m4_1, m4_1);
+    /**
+     * @engineInternal
+     * Computes world / inverse-transpose matrices into `_localData` on demand when dirty (or forced)
+     * and returns `_localData` for pooled upload without touching `_localBuffer`.
+     */
+    public syncLocalData (force = false): Float32Array {
+        if (this._localDataUpdated || force) {
+            this._localDataUpdated = false;
+            if (this._transform) {
+                const worldMatrix = this._transform._mat;
+                Mat4.toArray(this._localData, worldMatrix, UBOLocalEnum.MAT_WORLD_OFFSET);
+                Mat4.invert(m4_1, worldMatrix);
+                Mat4.transpose(m4_1, m4_1);
+                Mat4.toArray(this._localData, m4_1, UBOLocalEnum.MAT_WORLD_IT_OFFSET);
+            }
+            ++this._localDataVersion;
+        }
+        return this._localData;
+    }
 
-            Mat4.toArray(this._localData, m4_1, UBOLocalEnum.MAT_WORLD_IT_OFFSET);
-            this._localBuffer.update(this._localData);
+    /**
+     * @engineInternal
+     * Ensures the standalone `_localBuffer` exists and holds up-to-date `_localData`
+     * when a model falls back outside `WebGPULocalUniformPool`.
+     */
+    public flushLocalBuffer (): void {
+        if (!this._localBuffer || this._localDataUpdated || this._localBufferVersion !== this._localDataVersion) {
+            const buf = this.localBuffer;
+            if (buf) {
+                buf.update(this.syncLocalData(this._localBufferVersion < 0));
+                this._localBufferVersion = this._localDataVersion;
+            }
         }
     }
 
@@ -883,6 +953,7 @@ export class Model {
         } else {
             this._subModels[idx].destroy();
         }
+        this._subModels[idx].owner = this;
         this._subModels[idx].initialize(subMeshData, mat.passes, this.getMacroPatches(idx));
 
         this._updateAttributesAndBinding(idx);
@@ -1245,7 +1316,7 @@ export class Model {
         this._localDataUpdated = true;
     }
 
-    protected _initLocalDescriptors (subModelIndex: number): void {
+    protected _createLocalBuffer (): void {
         if (!this._localBuffer) {
             this._localBuffer = this._device.createBuffer(new BufferInfo(
                 BufferUsageBit.UNIFORM | BufferUsageBit.TRANSFER_DST,
@@ -1253,7 +1324,18 @@ export class Model {
                 UBOLocalEnum.SIZE,
                 UBOLocalEnum.SIZE,
             ));
+            this._localBufferVersion = -1;
         }
+    }
+
+    private _isLocalUBODeferred (): boolean {
+        return (this._device as { isLocalUBODeferred?: (p: object | null | undefined) => boolean } | null)
+            ?.isLocalUBODeferred?.(cclegacy.director?.root?.pipeline) ?? false;
+    }
+
+    protected _initLocalDescriptors (subModelIndex: number): void {
+        if (this._isLocalUBODeferred()) { return; }
+        this._createLocalBuffer();
     }
 
     protected _initLocalSHDescriptors (subModelIndex: number): void {
@@ -1287,7 +1369,9 @@ export class Model {
     }
 
     protected _updateLocalDescriptors (subModelIndex: number, descriptorSet: DescriptorSet): void {
-        if (this._localBuffer) descriptorSet.bindBuffer(UBOLocalEnum.BINDING, this._localBuffer);
+        if (this._localBuffer && !descriptorSet.getBuffer(UBOLocalEnum.BINDING)) {
+            descriptorSet.bindBuffer(UBOLocalEnum.BINDING, this._localBuffer);
+        }
     }
 
     protected _updateLocalSHDescriptors (subModelIndex: number, descriptorSet: DescriptorSet): void {

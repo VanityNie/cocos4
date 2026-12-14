@@ -24,6 +24,7 @@
 
 import { Pass } from '../render-scene';
 import { SubModel } from '../render-scene/scene';
+import type { Model } from '../render-scene/scene/model';
 import { UNIFORM_LIGHTMAP_TEXTURE_BINDING, UNIFORM_REFLECTION_PROBE_BLEND_CUBEMAP_BINDING, UNIFORM_REFLECTION_PROBE_CUBEMAP_BINDING,
     UNIFORM_REFLECTION_PROBE_TEXTURE_BINDING, ENABLE_PROBE_BLEND,
     IRenderPass,
@@ -48,6 +49,7 @@ export interface IInstancedItem {
     stride: number;
     shader: Shader | null;
     descriptorSet: DescriptorSet;
+    owner?: Model | null;
     lightingMap: Texture;
     reflectionProbeCubemap: Texture;
     reflectionProbePlanarMap: Texture;
@@ -118,7 +120,7 @@ export class InstancedBuffer {
             for (let i = 0; i < mappedInstances.length; ++i) {
                 const instance = mappedInstances[i];
                 if (instance.count >= MAX_CAPACITY) { continue; }
-                this._appendInstance(instance, attrs.buffer, shader, descriptorSet);
+                this._appendInstance(instance, attrs.buffer, shader, descriptorSet, subModel.owner);
                 return;
             }
         }
@@ -131,6 +133,7 @@ export class InstancedBuffer {
             stride,
             shader,
             descriptorSet,
+            subModel.owner,
             lightingMap,
             useReflectionProbeType,
             reflectionProbeCubemap,
@@ -139,7 +142,7 @@ export class InstancedBuffer {
         );
     }
 
-    private _appendInstance (instance: IInstancedItem, data: Uint8Array, shader: Shader, descriptorSet: DescriptorSet): void {
+    private _appendInstance (instance: IInstancedItem, data: Uint8Array, shader: Shader, descriptorSet: DescriptorSet, owner: Model | null): void {
         if (instance.count >= instance.capacity) { // resize buffers
             const requiredCapacity = instance.count + 1;
             const targetCapacity = Math.min(Math.max(instance.capacity << 1, requiredCapacity), MAX_CAPACITY);
@@ -165,6 +168,7 @@ export class InstancedBuffer {
         }
         instance.shader = shader;
         instance.descriptorSet = descriptorSet;
+        instance.owner = owner;
         instance.data.set(data, instance.stride * instance.count++);
         this.hasPendingModels = true;
     }
@@ -177,6 +181,7 @@ export class InstancedBuffer {
         stride: number,
         shader: Shader,
         descriptorSet: DescriptorSet,
+        owner: Model | null,
         lightingMap: Texture,
         useReflectionProbeType: number,
         reflectionProbeCubemap: Texture,
@@ -214,6 +219,7 @@ export class InstancedBuffer {
             stride,
             shader,
             descriptorSet,
+            owner,
             lightingMap,
             reflectionProbeCubemap,
             reflectionProbePlanarMap,
@@ -242,6 +248,7 @@ export class InstancedBuffer {
     public clear (): void {
         this.instances.forEach((instance) => {
             instance.count = 0;
+            instance.owner = null;
         });
         this.hasPendingModels = false;
         this._passPool.reset();
