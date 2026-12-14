@@ -29,6 +29,7 @@ export interface IWebGPUResourceHost {
     readonly device: GPUDevice;
     readonly capabilities?: WebGPUCapabilities;
     uidOf (obj: object): number;
+    onMemoryDelta? (kind: 'texture' | 'buffer', deltaBytes: number): void;
 }
 
 export interface WebGPUTextureDesc {
@@ -110,8 +111,55 @@ export interface WebGPUResourceTableStats {
     estimatedIdleBytes: number;
 }
 
+export type WebGPUPersistentMigration =
+    | { readonly kind: 'buffer'; readonly source: GPUBuffer; readonly target: GPUBuffer; readonly size: number; readonly oldBytes: number }
+    | { readonly kind: 'texture'; readonly source: GPUTexture; readonly target: GPUTexture; readonly desc: WebGPUTextureDesc; readonly oldBytes: number };
+
+export function composeTextureViewOptions (
+    base?: WebGPUTextureViewOptions,
+    override?: WebGPUTextureViewOptions,
+): WebGPUTextureViewOptions | undefined {
+    if (!base) return override;
+    if (!override) return base;
+    const baseMip = base.baseMipLevel ?? 0;
+    const relMip = override.baseMipLevel ?? 0;
+    if (base.mipLevelCount !== undefined && relMip >= base.mipLevelCount) {
+        throw new Error(`Texture subresource mip offset ${relMip} exceeds parent mipLevelCount ${base.mipLevelCount}`);
+    }
+    const remainingMips = base.mipLevelCount !== undefined ? base.mipLevelCount - relMip : undefined;
+    const mipLevelCount = override.mipLevelCount !== undefined
+        ? (remainingMips !== undefined ? Math.min(override.mipLevelCount, remainingMips) : override.mipLevelCount)
+        : remainingMips;
+
+    const baseLayer = base.baseArrayLayer ?? 0;
+    const relLayer = override.baseArrayLayer ?? 0;
+    if (base.arrayLayerCount !== undefined && relLayer >= base.arrayLayerCount) {
+        throw new Error(`Texture subresource layer offset ${relLayer} exceeds parent arrayLayerCount ${base.arrayLayerCount}`);
+    }
+    const remainingLayers = base.arrayLayerCount !== undefined ? base.arrayLayerCount - relLayer : undefined;
+    const arrayLayerCount = override.arrayLayerCount !== undefined
+        ? (remainingLayers !== undefined ? Math.min(override.arrayLayerCount, remainingLayers) : override.arrayLayerCount)
+        : remainingLayers;
+
+    return {
+        role: override.role ?? base.role,
+        format: override.format ?? base.format,
+        dimension: override.dimension ?? base.dimension,
+        aspect: override.aspect ?? base.aspect,
+        baseMipLevel: baseMip + relMip,
+        mipLevelCount,
+        baseArrayLayer: baseLayer + relLayer,
+        arrayLayerCount,
+        plane: override.plane ?? base.plane,
+    };
+}
+
 const MIN_BUFFER_BUCKET_BYTES = 256;
 const DEFAULT_MAX_IDLE_BYTES = 64 * 1024 * 1024;
+const GPU_TEX_COPY_SRC = 0x01;
+const GPU_TEX_COPY_DST = 0x02;
+const GPU_BUF_COPY_SRC = 0x04;
+const GPU_BUF_COPY_DST = 0x08;
 
 type Resource = GPUTexture | GPUBuffer;
 type IdleCount = 'idleTextures' | 'idleBuffers';
@@ -120,14 +168,18 @@ interface NamedResource<T extends Resource> {
     readonly resource: T;
     readonly byteOffset?: number;
     logicalByteSize?: number;
+    viewOptions?: WebGPUTextureViewOptions;
 }
 
 interface ManagedEntry<T extends Resource> extends NamedResource<T> {
     readonly key: string;
+    readonly bytes: number;
+    readonly usage?: number;
+    readonly texDesc?: WebGPUTextureDesc;
+    readonly bufSize?: number;
 }
 
 interface PoolEntry<T extends Resource> extends ManagedEntry<T> {
-    readonly bytes: number;
     readonly idleCount: IdleCount;
     readonly names: Set<string>;
     readonly evict: () => void;
@@ -137,8 +189,11 @@ interface PoolEntry<T extends Resource> extends ManagedEntry<T> {
 }
 
 interface ResourceStore<T extends Resource> {
+    readonly kind: 'texture' | 'buffer';
     readonly frame: Map<string, NamedResource<T>>;
     readonly external: Set<T>;
+    readonly externalByName: Map<string, NamedResource<T>>;
+    readonly externalRefCount: Map<T, number>;
     readonly persistent: Map<string, ManagedEntry<T>>;
     readonly buckets: Map<string, PoolEntry<T>[]>;
     readonly lastAssigned: Map<string, PoolEntry<T>>;
@@ -148,10 +203,50 @@ interface ResourceStore<T extends Resource> {
 
 type TextureViewEntry = GPUTextureViewDescriptor & { view: GPUTextureView; lastUsedSerial: number };
 
-function resourceStore<T extends Resource> (idleCount: IdleCount, notifyEviction: (resource: T) => void): ResourceStore<T> {
+function resourceStore<T extends Resource> (
+    kind: 'texture' | 'buffer',
+    idleCount: IdleCount,
+    notifyEviction: (resource: T) => void,
+): ResourceStore<T> {
     return {
-        frame: new Map(), external: new Set(), persistent: new Map(), buckets: new Map(), lastAssigned: new Map(), notifyEviction, idleCount,
+        kind, frame: new Map(), external: new Set(), externalByName: new Map(), externalRefCount: new Map(),
+        persistent: new Map(), buckets: new Map(), lastAssigned: new Map(), notifyEviction, idleCount,
     };
+}
+
+function sameTextureShape (a: WebGPUTextureDesc, b: WebGPUTextureDesc): boolean {
+    return (a.dimension ?? '2d') === (b.dimension ?? '2d')
+        && a.format === b.format
+        && a.width === b.width
+        && a.height === b.height
+        && (a.depthOrArrayLayers ?? 1) === (b.depthOrArrayLayers ?? 1)
+        && (a.mipLevelCount ?? 1) === (b.mipLevelCount ?? 1)
+        && (a.sampleCount ?? 1) === (b.sampleCount ?? 1);
+}
+
+function includesViewFormats (
+    existing: readonly GPUTextureFormat[] | undefined,
+    required: readonly GPUTextureFormat[] | undefined,
+): boolean {
+    if (!required?.length) return true;
+    if (!existing?.length) return false;
+    for (let i = 0; i < required.length; ++i) {
+        if (!existing.includes(required[i])) return false;
+    }
+    return true;
+}
+
+function mergeViewFormats (
+    a: readonly GPUTextureFormat[] | undefined,
+    b: readonly GPUTextureFormat[] | undefined,
+): readonly GPUTextureFormat[] | undefined {
+    if (!a?.length) return b;
+    if (!b?.length) return a;
+    const merged = [...a];
+    for (let i = 0; i < b.length; ++i) {
+        if (!merged.includes(b[i])) merged.push(b[i]);
+    }
+    return merged;
 }
 
 function textureKey (desc: WebGPUTextureDesc): string {
@@ -221,10 +316,11 @@ export class WebGPUResourceTable {
         ttlEvictions: 0, budgetEvictions: 0, idleTextures: 0, idleBuffers: 0, estimatedIdleBytes: 0,
     };
 
-    private readonly _textures = resourceStore<GPUTexture>('idleTextures', (texture) => this._evictTexture(texture));
-    private readonly _buffers = resourceStore<GPUBuffer>('idleBuffers', (buffer) => this.onBufferEvict?.(buffer, this._host.uidOf(buffer)));
+    private readonly _textures = resourceStore<GPUTexture>('texture', 'idleTextures', (texture) => this._evictTexture(texture));
+    private readonly _buffers = resourceStore<GPUBuffer>('buffer', 'idleBuffers', (buffer) => this.onBufferEvict?.(buffer, this._host.uidOf(buffer)));
     private readonly _leased: PoolEntry<Resource>[] = [];
     private readonly _idle = new Set<PoolEntry<Resource>>();
+    private readonly _pendingMigrations: WebGPUPersistentMigration[] = [];
     private readonly _ownedTextures = new WeakSet<GPUTexture>();
     private readonly _textureViews = new Map<number, { texture: GPUTexture; views: TextureViewEntry[] }>();
     private readonly _colorSlots: GPURenderPassColorAttachment[] = [];
@@ -254,16 +350,26 @@ export class WebGPUResourceTable {
         stats.buffersCreated = stats.buffersAliased = stats.ttlEvictions = stats.budgetEvictions = 0;
     }
 
-    public importTexture (name: string, texture: GPUTexture): GPUTexture {
-        this._textures.external.add(texture);
-        this._textures.frame.set(name, { resource: texture });
+    public importTexture (name: string, texture: GPUTexture, viewOptions?: WebGPUTextureViewOptions): GPUTexture {
+        this._importExternal(this._textures, name, { resource: texture, viewOptions });
         return texture;
     }
 
     public importBuffer (name: string, buffer: GPUBuffer, byteOffset = 0, logicalByteSize = Math.max(0, buffer.size - byteOffset)): GPUBuffer {
-        this._buffers.external.add(buffer);
-        this._buffers.frame.set(name, { resource: buffer, byteOffset, logicalByteSize });
+        this._importExternal(this._buffers, name, { resource: buffer, byteOffset, logicalByteSize });
         return buffer;
+    }
+
+    public getExternalTextureViewOptions (name: string): WebGPUTextureViewOptions | undefined {
+        return this._textures.frame.get(name)?.viewOptions ?? this._textures.externalByName.get(name)?.viewOptions;
+    }
+
+    public unbindExternalTexture (name: string, expected?: GPUTexture): void {
+        this._unbindExternal(this._textures, name, expected);
+    }
+
+    public unbindExternalBuffer (name: string, expected?: GPUBuffer): void {
+        this._unbindExternal(this._buffers, name, expected);
     }
 
     public invalidateExternalTexture (_name: string, texture: GPUTexture): void {
@@ -275,27 +381,71 @@ export class WebGPUResourceTable {
     }
 
     public acquirePersistentTexture (name: string, desc: WebGPUTextureDesc): GPUTexture {
-        const key = textureKey(desc);
         const prev = this._textures.persistent.get(name);
-        if (prev?.key === key) return prev.resource;
+        if (prev?.texDesc && sameTextureShape(prev.texDesc, desc)) {
+            if (((prev.usage ?? 0) & desc.usage) === desc.usage && includesViewFormats(prev.texDesc.viewFormats, desc.viewFormats)) {
+                return prev.resource;
+            }
+            const nextDesc: WebGPUTextureDesc = {
+                ...desc,
+                usage: (prev.usage ?? 0) | desc.usage | GPU_TEX_COPY_SRC | GPU_TEX_COPY_DST,
+                viewFormats: mergeViewFormats(prev.texDesc.viewFormats, desc.viewFormats),
+            };
+            const bytes = estimateTextureByteSize(nextDesc);
+            const resource = this._createTexture(nextDesc, bytes);
+            this._textures.persistent.set(name, {
+                key: textureKey(nextDesc), resource, bytes, usage: nextDesc.usage, texDesc: nextDesc,
+            });
+            this._textures.notifyEviction(prev.resource);
+            this._pendingMigrations.push({ kind: 'texture', source: prev.resource, target: resource, desc: prev.texDesc, oldBytes: prev.bytes });
+            return resource;
+        }
         this.removePersistentTexture(name);
-        const resource = this._createTexture(desc);
-        this._textures.persistent.set(name, { key, resource });
+        const createdDesc: WebGPUTextureDesc = { ...desc, usage: desc.usage | GPU_TEX_COPY_SRC | GPU_TEX_COPY_DST };
+        const bytes = estimateTextureByteSize(createdDesc);
+        const resource = this._createTexture(createdDesc, bytes);
+        this._textures.persistent.set(name, {
+            key: textureKey(createdDesc), resource, bytes, usage: createdDesc.usage, texDesc: createdDesc,
+        });
         return resource;
     }
 
     public acquirePersistentBuffer (name: string, desc: WebGPUBufferDesc): GPUBuffer {
-        const size = Math.max(4, desc.size);
-        const key = `${desc.usage}:${size}`;
+        const size = Math.max(4, Math.ceil(desc.size / 4) * 4);
         const prev = this._buffers.persistent.get(name);
-        if (prev?.key === key) {
-            prev.logicalByteSize = desc.size;
-            return prev.resource;
+        if (prev && prev.bufSize === size) {
+            if (((prev.usage ?? 0) & desc.usage) === desc.usage) {
+                prev.logicalByteSize = desc.size;
+                return prev.resource;
+            }
+            const nextUsage = (prev.usage ?? 0) | desc.usage | GPU_BUF_COPY_SRC | GPU_BUF_COPY_DST;
+            const resource = this._createBuffer({ ...desc, usage: nextUsage }, size);
+            this._buffers.persistent.set(name, {
+                key: `${nextUsage}:${size}`, resource, bytes: size, usage: nextUsage, bufSize: size, logicalByteSize: desc.size,
+            });
+            this._buffers.notifyEviction(prev.resource);
+            this._pendingMigrations.push({ kind: 'buffer', source: prev.resource, target: resource, size, oldBytes: prev.bytes });
+            return resource;
         }
         this.removePersistentBuffer(name);
-        const resource = this._createBuffer(desc, size);
-        this._buffers.persistent.set(name, { key, resource, logicalByteSize: desc.size });
+        const createdUsage = desc.usage | GPU_BUF_COPY_SRC | GPU_BUF_COPY_DST;
+        const resource = this._createBuffer({ ...desc, usage: createdUsage }, size);
+        this._buffers.persistent.set(name, {
+            key: `${createdUsage}:${size}`, resource, bytes: size, usage: createdUsage, bufSize: size, logicalByteSize: desc.size,
+        });
         return resource;
+    }
+
+    public consumePendingMigrations (): WebGPUPersistentMigration[] {
+        if (!this._pendingMigrations.length) return [];
+        const migrations = this._pendingMigrations.slice();
+        this._pendingMigrations.length = 0;
+        return migrations;
+    }
+
+    public destroyMigratedResource (migration: WebGPUPersistentMigration): void {
+        migration.source.destroy();
+        this._host.onMemoryDelta?.(migration.kind, -migration.oldBytes);
     }
 
     public removePersistentTexture (name: string): void {
@@ -458,6 +608,7 @@ export class WebGPUResourceTable {
         }
         const stats = this.stats;
         for (const entry of this._idle) {
+            if (entry.lastSerial >= this._serial) continue;
             if (this._serial - entry.lastSerial > maxIdleFrames) {
                 entry.evict();
                 ++stats.ttlEvictions;
@@ -465,7 +616,9 @@ export class WebGPUResourceTable {
         }
 
         if (this._idle.size <= maxIdleEntries && stats.estimatedIdleBytes <= maxIdleBytes) return;
-        const oldestFirst = Array.from(this._idle).sort((a, b) => a.lastSerial - b.lastSerial || a.lastAccess - b.lastAccess);
+        const oldestFirst = Array.from(this._idle)
+            .filter((entry) => entry.lastSerial < this._serial)
+            .sort((a, b) => a.lastSerial - b.lastSerial || a.lastAccess - b.lastAccess);
         for (const entry of oldestFirst) {
             entry.evict();
             ++stats.budgetEvictions;
@@ -480,12 +633,18 @@ export class WebGPUResourceTable {
     public release (): void {
         this.beginFrame(0);
         this.flushUnused();
+        for (const migration of this._pendingMigrations) this.destroyMigratedResource(migration);
+        this._pendingMigrations.length = 0;
         for (const name of this._textures.persistent.keys()) this.removePersistentTexture(name);
         for (const name of this._buffers.persistent.keys()) this.removePersistentBuffer(name);
         for (const texture of this._textures.external) this._textures.notifyEviction(texture);
         for (const buffer of this._buffers.external) this._buffers.notifyEviction(buffer);
         this._textures.external.clear();
+        this._textures.externalByName.clear();
+        this._textures.externalRefCount.clear();
         this._buffers.external.clear();
+        this._buffers.externalByName.clear();
+        this._buffers.externalRefCount.clear();
         for (const { texture } of this._textureViews.values()) this._evictTexture(texture);
         this._colorSlots.length = this._colorAttachments.length = this._targetSignature.colorFormats.length = 0;
         this._depthStencilAttachment = undefined;
@@ -498,7 +657,7 @@ export class WebGPUResourceTable {
         this._buffers.frame.clear();
     }
 
-    private _createTexture (desc: WebGPUTextureDesc): GPUTexture {
+    private _createTexture (desc: WebGPUTextureDesc, bytes = estimateTextureByteSize(desc)): GPUTexture {
         const texture = this._host.device.createTexture({
             size: { width: desc.width, height: desc.height, depthOrArrayLayers: desc.depthOrArrayLayers },
             dimension: desc.dimension,
@@ -511,17 +670,55 @@ export class WebGPUResourceTable {
         });
         this._ownedTextures.add(texture);
         ++this.stats.texturesCreated;
+        this._host.onMemoryDelta?.('texture', bytes);
         return texture;
     }
 
     private _createBuffer (desc: WebGPUBufferDesc, size: number): GPUBuffer {
         const buffer = this._host.device.createBuffer({ size, usage: desc.usage, label: desc.label });
         ++this.stats.buffersCreated;
+        this._host.onMemoryDelta?.('buffer', size);
         return buffer;
+    }
+
+    private _importExternal<T extends Resource> (store: ResourceStore<T>, name: string, entry: NamedResource<T>): void {
+        const prev = store.externalByName.get(name);
+        if (prev && prev.resource !== entry.resource) {
+            this._releaseExternalRef(store, prev.resource);
+        }
+        if (!prev || prev.resource !== entry.resource) {
+            const count = store.externalRefCount.get(entry.resource) ?? 0;
+            store.externalRefCount.set(entry.resource, count + 1);
+            store.external.add(entry.resource);
+        }
+        store.externalByName.set(name, entry);
+        store.frame.set(name, entry);
+    }
+
+    private _unbindExternal<T extends Resource> (store: ResourceStore<T>, name: string, expected?: T): void {
+        const prev = store.externalByName.get(name);
+        if (!prev) return;
+        if (expected && prev.resource !== expected) return;
+        store.externalByName.delete(name);
+        if (store.frame.get(name)?.resource === prev.resource) store.frame.delete(name);
+        this._releaseExternalRef(store, prev.resource);
+    }
+
+    private _releaseExternalRef<T extends Resource> (store: ResourceStore<T>, resource: T): void {
+        const next = (store.externalRefCount.get(resource) ?? 0) - 1;
+        if (next > 0) {
+            store.externalRefCount.set(resource, next);
+            return;
+        }
+        store.externalRefCount.delete(resource);
+        store.external.delete(resource);
+        store.notifyEviction(resource);
     }
 
     private _invalidateExternal<T extends Resource> (store: ResourceStore<T>, resource: T): void {
         for (const [name, value] of store.frame) if (value.resource === resource) store.frame.delete(name);
+        for (const [name, value] of store.externalByName) if (value.resource === resource) store.externalByName.delete(name);
+        store.externalRefCount.delete(resource);
         store.external.delete(resource);
         store.notifyEviction(resource);
     }
@@ -532,6 +729,7 @@ export class WebGPUResourceTable {
         store.persistent.delete(name);
         store.notifyEviction(entry.resource);
         entry.resource.destroy();
+        this._host.onMemoryDelta?.(store.kind, -entry.bytes);
     }
 
     private _findAvailable<T extends Resource> (
@@ -565,6 +763,7 @@ export class WebGPUResourceTable {
                 }
                 store.notifyEviction(resource);
                 resource.destroy();
+                this._host.onMemoryDelta?.(store.kind, -entry.bytes);
             },
         };
         bucket.push(entry);
@@ -600,9 +799,11 @@ export class WebGPUResourceTable {
 
     private _getView (texture: GPUTexture, options: WebGPUTextureViewOptions | undefined, role: WebGPUTextureViewRole | undefined): GPUTextureView {
         const attachment = role === 'color-attachment' || role === 'resolve-target' || role === 'depth-attachment';
-        const dimension = options?.dimension ?? (attachment ? (texture.dimension === '3d' && role === 'color-attachment' ? '3d' : '2d') : undefined);
-        const mipLevelCount = options?.mipLevelCount ?? (attachment || role === 'storage' ? 1 : undefined);
-        const arrayLayerCount = options?.arrayLayerCount ?? (attachment ? 1 : undefined);
+        const dimension = attachment
+            ? (texture.dimension === '3d' && role === 'color-attachment' ? '3d' : '2d')
+            : options?.dimension;
+        const mipLevelCount = attachment ? 1 : (options?.mipLevelCount ?? (role === 'storage' ? 1 : undefined));
+        const arrayLayerCount = attachment ? 1 : options?.arrayLayerCount;
         const baseMipLevel = options?.baseMipLevel ?? 0;
         const baseArrayLayer = options?.baseArrayLayer ?? 0;
         const format = options?.format;
