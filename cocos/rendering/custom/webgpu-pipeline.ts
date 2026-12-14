@@ -125,20 +125,29 @@ function textureDimensionOf (type: TextureType): ResourceDimension {
 /** Writes the description implied by an external texture; returns whether anything changed. */
 function describeExternalTexture (desc: ResourceDesc, texture: Texture): boolean {
     const info = texture.info;
-    const dimension = textureDimensionOf(info.type);
-    const depthOrArraySize = dimension === ResourceDimension.TEXTURE3D ? info.depth : info.layerCount;
-    if (desc.dimension === dimension && desc.viewType === info.type && desc.format === texture.format
-        && desc.width === info.width && desc.height === info.height && desc.depthOrArraySize === depthOrArraySize
-        && desc.mipLevels === info.levelCount && desc.sampleCount === info.samples && desc.textureFlags === info.flags) {
+    const viewInfo = texture.viewInfo;
+    const viewType = viewInfo ? viewInfo.type : info.type;
+    const format = viewInfo ? viewInfo.format : texture.format;
+    const baseLevel = viewInfo ? viewInfo.baseLevel : 0;
+    const dimension = textureDimensionOf(viewType);
+    const width = Math.max(1, info.width >> baseLevel);
+    const height = Math.max(1, info.height >> baseLevel);
+    const depthOrArraySize = dimension === ResourceDimension.TEXTURE3D
+        ? Math.max(1, info.depth >> baseLevel)
+        : (viewInfo ? viewInfo.layerCount : info.layerCount);
+    const mipLevels = viewInfo ? viewInfo.levelCount : info.levelCount;
+    if (desc.dimension === dimension && desc.viewType === viewType && desc.format === format
+        && desc.width === width && desc.height === height && desc.depthOrArraySize === depthOrArraySize
+        && desc.mipLevels === mipLevels && desc.sampleCount === info.samples && desc.textureFlags === info.flags) {
         return false;
     }
     desc.dimension = dimension;
-    desc.viewType = info.type;
-    desc.format = texture.format;
-    desc.width = info.width;
-    desc.height = info.height;
+    desc.viewType = viewType;
+    desc.format = format;
+    desc.width = width;
+    desc.height = height;
     desc.depthOrArraySize = depthOrArraySize;
-    desc.mipLevels = info.levelCount;
+    desc.mipLevels = mipLevels;
     desc.sampleCount = info.samples;
     desc.textureFlags = info.flags;
     return true;
@@ -172,6 +181,7 @@ export class WebGPUPipeline extends WebSetter implements Pipeline {
     private _enableCpuLightCulling = true;
     private readonly _resourceUses: string[] = [];
     private readonly _pendingRemovals: string[] = [];
+    private readonly _retiredExternalTextureSlots: number[] = [];
     private _retiredResourceSeq = 0;
     private readonly _copyPassMat: Material = new Material();
     private _defaultSampler: Sampler | null = null;
@@ -334,15 +344,19 @@ export class WebGPUPipeline extends WebSetter implements Pipeline {
         this.setMacroInt('CC_DIR_SHADOW_PCF_TYPE', PCFType.HARD);
         this.setMacroInt('CC_DIR_LIGHT_SHADOW_TYPE', 0);
         this.setMacroBool('CC_CASCADED_LAYERS_TRANSITION', false);
+        (this.device as { setLocalUBODeferred?: (pipeline: object, enabled: boolean) => void }).setLocalUBODeferred?.(this, true);
         return true;
     }
 
     public destroy (): boolean {
         this._inFrame = false;
         this._flushPendingRemovals();
+        this._retiredExternalTextureSlots.length = 0;
         this._nativeExecutor?.destroy();
         this._nativeExecutor = null;
+        (this.device as { setLocalUBODeferred?: (pipeline: object, enabled: boolean) => void }).setLocalUBODeferred?.(this, false);
         this._copyPassMat.destroy();
+        this.framePool.destroy();
         this.renderGraph.clear();
         this.resourceGraph.clear();
         this.pipelineSceneData?.destroy();
@@ -459,7 +473,16 @@ export class WebGPUPipeline extends WebSetter implements Pipeline {
         const graph = this.resourceGraph;
         const id = graph.find(name);
         if (id !== graph.N) {
-            this.updateStorageBuffer(name, size, format);
+            const traits = graph.getTraits(id);
+            if (traits.residency !== residency) {
+                if (traits.residency === ResourceResidency.PERSISTENT) {
+                    this._nativeExecutor?.removePersistentResource(name);
+                }
+                traits.residency = residency;
+                ++graph.version;
+            }
+            const desc = graph.getDesc(id);
+            this.assignDescription(desc, format === Format.UNKNOWN ? desc.format : format, size, 1, 1, 1, 1, SampleCount.X1, flags);
             return id;
         }
         const desc = new ResourceDesc();
@@ -555,7 +578,35 @@ export class WebGPUPipeline extends WebSetter implements Pipeline {
         const graph = this.resourceGraph;
         const id = graph.find(name);
         if (id !== graph.N) {
-            this.updateResource(name, format, width, height, depth, arraySize, mipLevels, sampleCount);
+            const traits = graph.getTraits(id);
+            if (traits.residency !== residency) {
+                if (traits.residency === ResourceResidency.PERSISTENT) {
+                    this._nativeExecutor?.removePersistentResource(name);
+                }
+                traits.residency = residency;
+                ++graph.version;
+            }
+            const desc = graph.getDesc(id);
+            const dimension = textureDimensionOf(type);
+            if (desc.dimension !== dimension || desc.viewType !== type) {
+                desc.dimension = dimension;
+                desc.viewType = type;
+                ++graph.version;
+            }
+            if (desc.flags !== flags) {
+                graph.getSampler(id).copy(defaultSamplerInfoFor(flags));
+            }
+            this.assignDescription(
+                desc,
+                format === Format.UNKNOWN ? desc.format : format,
+                width,
+                height,
+                depth,
+                arraySize,
+                mipLevels,
+                sampleCount,
+                flags,
+            );
             return id;
         }
         const desc = new ResourceDesc();
@@ -646,8 +697,19 @@ export class WebGPUPipeline extends WebSetter implements Pipeline {
         flags: ResourceFlags,
     ): void {
         const depthOrArraySize = desc.dimension === ResourceDimension.TEXTURE3D ? depth : arraySize;
+        let clampedMips = Math.max(1, mipLevels);
+        if (desc.dimension !== ResourceDimension.BUFFER) {
+            if (sampleCount > SampleCount.X1) {
+                clampedMips = 1;
+            } else {
+                const maxDim = desc.dimension === ResourceDimension.TEXTURE3D
+                    ? Math.max(1, width, height, depth)
+                    : Math.max(1, width, height);
+                clampedMips = Math.min(clampedMips, Math.floor(Math.log2(maxDim)) + 1);
+            }
+        }
         if (desc.format === format && desc.width === width && desc.height === height
-            && desc.depthOrArraySize === depthOrArraySize && desc.mipLevels === mipLevels
+            && desc.depthOrArraySize === depthOrArraySize && desc.mipLevels === clampedMips
             && desc.sampleCount === sampleCount && desc.flags === flags) {
             return;
         }
@@ -655,7 +717,7 @@ export class WebGPUPipeline extends WebSetter implements Pipeline {
         desc.width = width;
         desc.height = height;
         desc.depthOrArraySize = depthOrArraySize;
-        desc.mipLevels = mipLevels;
+        desc.mipLevels = clampedMips;
         desc.sampleCount = sampleCount;
         desc.flags = flags;
         ++this.resourceGraph.version;
@@ -889,6 +951,32 @@ export class WebGPUPipeline extends WebSetter implements Pipeline {
         const desc = new ResourceDesc();
         describeExternalTexture(desc, texture);
         desc.flags = flags;
+        const sampler = defaultSamplerInfoFor(flags);
+        while (this._retiredExternalTextureSlots.length > 0) {
+            const slot = this._retiredExternalTextureSlots.pop()!;
+            if (slot >= graph.nv() || !graph.h(ResourceGraphValue.PersistentTexture, slot)) continue;
+            let hasChild = false;
+            for (const _ of graph.children(slot)) { hasChild = true; break; }
+            if (hasChild) continue;
+            graph.setName(slot, name);
+            graph.value(ResourceGraphValue.PersistentTexture, slot).texture = texture;
+            const slotDesc = graph.getDesc(slot);
+            slotDesc.dimension = desc.dimension;
+            slotDesc.viewType = desc.viewType;
+            slotDesc.format = desc.format;
+            slotDesc.width = desc.width;
+            slotDesc.height = desc.height;
+            slotDesc.depthOrArraySize = desc.depthOrArraySize;
+            slotDesc.mipLevels = desc.mipLevels;
+            slotDesc.sampleCount = desc.sampleCount;
+            slotDesc.textureFlags = desc.textureFlags;
+            slotDesc.flags = flags;
+            graph.getTraits(slot).residency = ResourceResidency.EXTERNAL;
+            graph.getStates(slot).states = 0;
+            graph.getSampler(slot).copy(sampler);
+            ++graph.version;
+            return slot;
+        }
         return graph.addVertex(
             ResourceGraphValue.PersistentTexture,
             new PersistentTexture(texture),
@@ -896,7 +984,7 @@ export class WebGPUPipeline extends WebSetter implements Pipeline {
             desc,
             new ResourceTraits(ResourceResidency.EXTERNAL),
             new ResourceStates(),
-            defaultSamplerInfoFor(flags),
+            sampler,
         );
     }
 
@@ -917,13 +1005,21 @@ export class WebGPUPipeline extends WebSetter implements Pipeline {
         if (descChanged) {
             ++graph.version;
         }
-        if (previous && (previous !== texture || descChanged)) {
-            this.invalidateExternalTexture(name, previous);
+        if (previous) {
+            if (previous !== texture) {
+                this._nativeExecutor?.unbindExternalTexture(name, previous);
+            } else if (descChanged) {
+                this.invalidateExternalTexture(name, previous);
+            }
         }
     }
 
     public invalidateExternalTexture (name: string, texture: Texture): void {
         this._nativeExecutor?.invalidateExternalTexture(name, texture);
+    }
+
+    public removePersistentResource (name: string): void {
+        this._nativeExecutor?.removePersistentResource(name);
     }
 
     /**
@@ -955,11 +1051,16 @@ export class WebGPUPipeline extends WebSetter implements Pipeline {
         const persistent = graph.value(ResourceGraphValue.PersistentTexture, resID);
         const texture = persistent.texture;
         if (texture) {
-            this.invalidateExternalTexture(name, texture);
+            this._nativeExecutor?.unbindExternalTexture(name, texture);
             persistent.texture = null;
         }
         graph.getTraits(resID).residency = ResourceResidency.MANAGED;
         graph.setName(resID, `\0removed:${resID}:${++this._retiredResourceSeq}`);
+        let hasChild = false;
+        for (const _ of graph.children(resID)) { hasChild = true; break; }
+        if (!hasChild) {
+            this._retiredExternalTextureSlots.push(resID);
+        }
         ++graph.version;
     }
 
@@ -1055,16 +1156,19 @@ export class WebGPUPipeline extends WebSetter implements Pipeline {
     }
 
     public addCopyPass (copyPairs: CopyPair[]): void {
+        const pool = this.framePool.graphObjects;
+        const pass = pool.createCopyPass();
         for (const pair of copyPairs) {
-            const targetName = pair.target;
-            const tarVerId = this.resourceGraph.find(targetName);
-            const resDesc = this.resourceGraph.getDesc(tarVerId);
-            const builder = this.addRenderPassImpl(resDesc.width, resDesc.height, 'copy-pass');
-            builder.addRenderTarget(targetName, LoadOp.CLEAR, StoreOp.STORE, this.framePool.createColor());
-            builder.setFloat('flip', this.getCombineSignY());
-            builder.addTexture(pair.source, 'outputResultMap');
-            builder.addQueue(QueueHint.NONE).addFullscreenQuad(this._copyPassMat, 0, SceneFlags.NONE);
+            pass.copyPairs.push(pair);
         }
+        this.renderGraph.addVertex<RenderGraphValue.Copy>(
+            RenderGraphValue.Copy,
+            pass,
+            'CopyPass',
+            '',
+            pool.createRenderData(),
+            !DEBUG,
+        );
     }
 
     public addUploadPass (uploadPairs: UploadPair[]): void {

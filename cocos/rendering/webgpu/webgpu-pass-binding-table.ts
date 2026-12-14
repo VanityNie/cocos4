@@ -484,6 +484,8 @@ export class WebGPUPassBindingTable {
     private readonly _scalarF32 = new Float32Array(this._scalarScratchBuf);
     private readonly _scalarI32 = new Int32Array(this._scalarScratchBuf);
     private readonly _scalarU32 = new Uint32Array(this._scalarScratchBuf);
+    private _staticScratchU32 = new Uint32Array(256);
+    private readonly _staticScratchOffsets: number[] = [];
     private readonly _bindResult: WebGPUPassBindResult = {
         bindGroup: null!,
         dynamicOffsets: EMPTY_DYNAMIC_OFFSETS,
@@ -800,6 +802,23 @@ export class WebGPUPassBindingTable {
         ringChunk: UniformRingChunk | null,
         dataChain: readonly (RenderData | null | undefined)[],
     ): void {
+        let scratchU32 = this._staticScratchU32;
+        const scratchOffsets = this._staticScratchOffsets;
+        if (staticSlot) {
+            const blocks = staticSlot.blocks;
+            let totalWords = 0;
+            scratchOffsets.length = blocks.length;
+            for (let b = 0; b < blocks.length; ++b) {
+                scratchOffsets[b] = totalWords;
+                totalWords += blocks[b].cpuU32.length;
+            }
+            if (scratchU32.length < totalWords) {
+                scratchU32 = new Uint32Array(Math.max(totalWords, scratchU32.length * 2));
+                this._staticScratchU32 = scratchU32;
+            }
+            scratchU32.fill(0, 0, totalWords);
+        }
+
         for (const data of dataChain) {
             if (!data) continue;
             for (const [constID, values] of data.constants) {
@@ -822,32 +841,23 @@ export class WebGPUPassBindingTable {
                         }
                     }
                 } else {
-                    const staticBlock = staticSlot!.blocks[block.slotIndex];
-                    const dstU32 = staticBlock.cpuU32;
+                    const blockBase = scratchOffsets[block.slotIndex];
                     const scalarView = scalarKind === ConstantScalarKind.FLOAT
                         ? this._scalarF32
                         : (scalarKind === ConstantScalarKind.INT ? this._scalarI32 : this._scalarU32);
                     const scalarU32 = this._scalarU32;
                     if (chunkFloats === chunkStride) {
-                        const baseDst = loc.floatOffset;
+                        const baseDst = blockBase + loc.floatOffset;
                         for (let i = 0; i < len; ++i) {
                             scalarView[0] = values[i];
-                            const bits = scalarU32[0];
-                            const dst = baseDst + i;
-                            if (dstU32[dst] === bits) continue;
-                            dstU32[dst] = bits;
-                            staticBlock.dirty = true;
+                            scratchU32[baseDst + i] = scalarU32[0];
                         }
                     } else {
-                        for (let src = 0, dstBase = loc.floatOffset; src < len; dstBase += chunkStride) {
+                        for (let src = 0, dstBase = blockBase + loc.floatOffset; src < len; dstBase += chunkStride) {
                             const end = Math.min(src + chunkFloats, len);
                             for (let k = 0; src < end; ++src, ++k) {
                                 scalarView[0] = values[src];
-                                const bits = scalarU32[0];
-                                const dst = dstBase + k;
-                                if (dstU32[dst] === bits) continue;
-                                dstU32[dst] = bits;
-                                staticBlock.dirty = true;
+                                scratchU32[dstBase + k] = scalarU32[0];
                             }
                         }
                     }
@@ -856,7 +866,18 @@ export class WebGPUPassBindingTable {
         }
 
         if (!staticSlot) return;
-        for (const block of staticSlot.blocks) {
+        const blocks = staticSlot.blocks;
+        for (let b = 0; b < blocks.length; ++b) {
+            const block = blocks[b];
+            const dstU32 = block.cpuU32;
+            const blockBase = scratchOffsets[b];
+            for (let i = 0; i < dstU32.length; ++i) {
+                const bits = scratchU32[blockBase + i];
+                if (dstU32[i] !== bits) {
+                    dstU32[i] = bits;
+                    block.dirty = true;
+                }
+            }
             if (block.dirty && !block.queued) {
                 block.queued = true;
                 this._dirtyStaticBlocks.push(block);
