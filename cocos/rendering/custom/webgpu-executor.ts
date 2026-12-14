@@ -25,6 +25,7 @@
 import { DEBUG } from 'internal:constants';
 import { ClearFlagBit, ComparisonFunc, Format, LoadOp, Rect, StoreOp } from '../../gfx';
 import type { Buffer, Device, Texture, Viewport } from '../../gfx';
+import type { WebGPUDevice } from '../../gfx/webgpu/webgpu-device';
 import { ShadowType } from '../../render-scene/scene';
 import { PipelineSceneData } from '../pipeline-scene-data';
 import { WebGPUBuiltinQuads } from '../webgpu/webgpu-builtin-quads';
@@ -32,6 +33,7 @@ import { WebGPUDrawRecorder } from '../webgpu/webgpu-draw-recorder';
 import type { WebGPUQueueBindings } from '../webgpu/webgpu-draw-recorder';
 import { gfxFormatToGPUTextureFormat, hasStencilFormat } from '../webgpu/webgpu-format-utils';
 import type { WebGPUTextureSampling } from '../webgpu/webgpu-format-utils';
+import { WebGPULocalUniformPool } from '../webgpu/webgpu-local-uniform-pool';
 import { WebGPUPassBindingTable } from '../webgpu/webgpu-pass-binding-table';
 import { WebGPUPipelineCache } from '../webgpu/webgpu-pipeline-cache';
 import { WebGPUResourceTable } from '../webgpu/webgpu-resource-table';
@@ -256,6 +258,7 @@ export class WebGPUExecutor {
     public readonly resourceTable: WebGPUResourceTable;
     public readonly pipelineCache: WebGPUPipelineCache;
     public readonly passBindingTable: WebGPUPassBindingTable;
+    public readonly localUniformPool: WebGPULocalUniformPool;
     public readonly builtinQuads: WebGPUBuiltinQuads;
     public readonly recorder: WebGPUDrawRecorder;
     public readonly culling: ISceneCullingProvider;
@@ -273,7 +276,7 @@ export class WebGPUExecutor {
     private readonly _bindings: WebGPUQueueBindings[] = [];
     private readonly _sceneQueues = new Map<number, RenderQueue>();
     private readonly _uploads = new Map<UploadPair, { buffer: GPUBuffer; size: number }>();
-    private readonly _tempBuffers: GPUBuffer[] = [];
+    private readonly _transientResources: { destroy (): void }[] = [];
 
     constructor (init: WebGPUExecutorInit | WebGPUPipeline) {
         this._resources = init.resourceGraph;
@@ -294,9 +297,14 @@ export class WebGPUExecutor {
         this.resourceTable = new WebGPUResourceTable(this.bridge);
         this.pipelineCache = new WebGPUPipelineCache(this.bridge);
         this.passBindingTable = new WebGPUPassBindingTable(this.bridge, this._layout);
+        this.localUniformPool = new WebGPULocalUniformPool(this.bridge.device);
         this.builtinQuads = new WebGPUBuiltinQuads(this.bridge.device);
         this.recorder = new WebGPUDrawRecorder(this.bridge, this.pipelineCache, this.builtinQuads);
         this.bridge.attachResourceTable(this.resourceTable);
+        this.bridge.attachLocalUniformPool(this.localUniformPool);
+        if (this._pipeline) {
+            (this._pipeline.device as WebGPUDevice).setLocalUBODeferred(this._pipeline, true);
+        }
         const getTexture = this.resourceTable.getTexture.bind(this.resourceTable);
         this.resourceTable.getTexture = (name): GPUTexture | null => getTexture(this._viewRoots.get(name) ?? name);
         this.bridge.getTextureViewByName = (name, options): GPUTextureView | null => {
@@ -314,10 +322,11 @@ export class WebGPUExecutor {
     }
 
     public execute (rg: RenderGraph): void {
-        const { plan, resourceTable, passBindingTable, builtinQuads, recorder, bridge, pipelineCache } = this;
+        const { plan, resourceTable, passBindingTable, localUniformPool, builtinQuads, recorder, bridge, pipelineCache } = this;
         plan.compile(rg, this._resources);
         resourceTable.beginFrame();
         passBindingTable.beginFrame(resourceTable.serial);
+        localUniformPool.beginFrame(resourceTable.serial);
         builtinQuads.beginFrame();
         recorder.resetFrameStats();
         bridge.beginFrame(resourceTable.serial);
@@ -327,14 +336,21 @@ export class WebGPUExecutor {
         this._prepare(rg);
 
         const { device } = bridge;
-        const encoder = device.createCommandEncoder();
-        this._encode(rg, encoder);
-        device.queue.submit([encoder.finish()]);
+        const gfxDevice = this._pipeline?.device as { beginCommandRecording?: () => void; endCommandRecording?: () => void } | undefined;
+        gfxDevice?.beginCommandRecording?.();
+        try {
+            const encoder = device.createCommandEncoder();
+            this._encode(rg, encoder);
+            device.queue.submit([encoder.finish()]);
+        } finally {
+            gfxDevice?.endCommandRecording?.();
+            this._destroyTransientResources();
+        }
 
-        this._destroyTransientBuffers();
         this._writeStats();
         resourceTable.endFrameSweep();
         passBindingTable.endFrameSweep();
+        localUniformPool.endFrameSweep();
         bridge.endFrameSweep();
     }
 
@@ -349,7 +365,7 @@ export class WebGPUExecutor {
     }
 
     public release (): void {
-        this._destroyTransientBuffers();
+        this._destroyTransientResources();
         this.culling.clear();
         this._sceneQueues.clear();
         this._bindings.length = 0;
@@ -361,19 +377,23 @@ export class WebGPUExecutor {
         this._lightBuffer = null;
         this.resourceTable.release();
         this.passBindingTable.release();
+        this.localUniformPool.release();
         this.pipelineCache.release();
         this.recorder.clearPipelineL1Cache();
         this.builtinQuads.destroy();
         this.bridge.release();
+        if (this._pipeline) {
+            (this._pipeline.device as WebGPUDevice).setLocalUBODeferred(this._pipeline, false);
+        }
     }
 
     public destroy (): void {
         this.release();
     }
 
-    private _destroyTransientBuffers (): void {
-        for (const buffer of this._tempBuffers) buffer.destroy();
-        this._tempBuffers.length = 0;
+    private _destroyTransientResources (): void {
+        for (const resource of this._transientResources) resource.destroy();
+        this._transientResources.length = 0;
         for (const { buffer } of this._uploads.values()) buffer.destroy();
         this._uploads.clear();
     }
@@ -522,6 +542,13 @@ export class WebGPUExecutor {
         for (const queue of this._sceneQueues.values()) {
             if (uploaded.has(queue)) continue;
             uploaded.add(queue);
+            for (const drawQueue of [queue.opaqueQueue, queue.transparentQueue]) {
+                const { instances } = drawQueue;
+                for (let i = 0; i < instances.length; ++i) {
+                    const owner = instances[i].subModel?.owner;
+                    if (owner) this.localUniformPool.syncModel(owner);
+                }
+            }
             for (const instancing of [queue.opaqueInstancingQueue, queue.transparentInstancingQueue]) {
                 for (const batch of instancing.instanceBuffers) {
                     if (!batch.hasPendingModels) continue;
@@ -535,6 +562,9 @@ export class WebGPUExecutor {
                 }
             }
         }
+        const profiler = this._pipeline?.profiler;
+        if (profiler?.enabled) this.localUniformPool.syncModel(profiler);
+        this.localUniformPool.flush();
         for (let i = 0; i < plan.topPassCount; ++i) {
             const id = plan.topPassVerts[i];
             if (!plan.alivePasses[i] || !rg.h(RenderGraphValue.Copy, id)) continue;
@@ -632,6 +662,20 @@ export class WebGPUExecutor {
                 if (kind === RenderGraphValue.Scene) {
                     const queue = this._resolveRenderQueue(child, rg.value(kind, child));
                     if (queue) this._sceneQueues.set(child, queue);
+                } else if (kind === RenderGraphValue.Blit) {
+                    const blit = rg.value(kind, child);
+                    if (blit.blitType === BlitType.DRAW_2D) {
+                        const batches = blit.camera?.scene?.batches;
+                        if (batches) {
+                            const vis = blit.camera!.visibility;
+                            for (let b = 0; b < batches.length; ++b) {
+                                const batch = batches[b];
+                                if ((vis & batch.visFlags) && batch.model) this.localUniformPool.syncModel(batch.model);
+                            }
+                        }
+                    } else if (blit.blitType === BlitType.DRAW_3D) {
+                        for (let m = 0; m < blit.models.length; ++m) this.localUniformPool.syncModel(blit.models[m]);
+                    }
                 }
                 const childData = rg.getData(child);
                 if (childData.constants.size || childData.buffers.size || childData.textures.size || childData.samplers.size) {
@@ -870,7 +914,7 @@ export class WebGPUExecutor {
             if (size <= 0 || (sourceSlice.buffer === targetSlice.buffer && sourceSlice.offset === targetSlice.offset)) return;
             if (sourceSlice.buffer === targetSlice.buffer) {
                 const temp = this.bridge.device.createBuffer({ size, usage: GPU_BUF_COPY_SRC | GPU_BUF_COPY_DST });
-                this._tempBuffers.push(temp);
+                this._transientResources.push(temp);
                 encoder.copyBufferToBuffer(sourceSlice.buffer, sourceSlice.offset, temp, 0, size);
                 encoder.copyBufferToBuffer(temp, 0, targetSlice.buffer, targetSlice.offset, size);
             } else {

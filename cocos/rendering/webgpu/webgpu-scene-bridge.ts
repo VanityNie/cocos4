@@ -101,6 +101,7 @@ import type {
     IWebGPUResourceHost,
     WebGPUTextureViewOptions,
 } from './webgpu-resource-table';
+import type { WebGPULocalUniformPool } from './webgpu-local-uniform-pool';
 
 const INVALID_ID = 0xFFFFFFFF;
 const DEFAULT_STORAGE_BUFFER_SIZE = 256;
@@ -176,6 +177,9 @@ export interface WebGPUCompiledSetInfo {
     readonly layoutUID: number;
     readonly isEmpty: boolean;
     readonly dynamicOffsetCount: number;
+    readonly localDynamicSlotIndex: number;
+    readonly localBinding: number;
+    readonly isPureLocalSet: boolean;
     readonly slots: readonly CompiledSlotMeta[];
 }
 
@@ -210,6 +214,7 @@ interface TrackedSampler {
 interface CachedSetEntry {
     readonly layoutUID: number;
     readonly bindingVersion: number;
+    readonly poolVersion: number;
     readonly hasUnversioned: boolean;
     readonly group: GPUBindGroup;
     readonly trackedResources: readonly TrackedSlotResource[];
@@ -381,6 +386,8 @@ export class WebGPUSceneBridge
     private readonly _samplerBindingOffset: number;
     private _resourceTable: WebGPUResourceTable | null = null;
     private _standaloneViews: WebGPUResourceTable | null = null;
+    private _localPool: WebGPULocalUniformPool | null = null;
+    private readonly _pureLocalBindGroups = new Map<number, { version: number; group: GPUBindGroup }>();
 
     private readonly _uids = new WeakMap<object, number>();
     private _nextUID = 1;
@@ -442,6 +449,20 @@ export class WebGPUSceneBridge
 
     public attachResourceTable (table: WebGPUResourceTable): void {
         this._resourceTable = table;
+    }
+
+    public attachLocalUniformPool (pool: WebGPULocalUniformPool | null): void {
+        if (this._localPool === pool) return;
+        this._localPool = pool;
+        this._pureLocalBindGroups.clear();
+        this._bglCache.clear();
+        this._programLayouts.clear();
+        this._programLayoutsWithOverrides.clear();
+        this._dsBindGroupCache = new WeakMap();
+    }
+
+    public get localUniformPool (): WebGPULocalUniformPool | null {
+        return this._localPool;
     }
 
     public uidOf (obj: object): number {
@@ -517,7 +538,16 @@ export class WebGPUSceneBridge
     private _getEmptySetInfo (): WebGPUCompiledSetInfo {
         if (!this._emptySetInfo) {
             const layout = this.device.createBindGroupLayout({ entries: [] });
-            this._emptySetInfo = { layout, layoutUID: this.uidOf(layout), isEmpty: true, dynamicOffsetCount: 0, slots: [] };
+            this._emptySetInfo = {
+                layout,
+                layoutUID: this.uidOf(layout),
+                isEmpty: true,
+                dynamicOffsetCount: 0,
+                localDynamicSlotIndex: -1,
+                localBinding: -1,
+                isPureLocalSet: false,
+                slots: [],
+            };
         }
         return this._emptySetInfo;
     }
@@ -530,7 +560,9 @@ export class WebGPUSceneBridge
     ): GPUBindGroupLayout | null {
         if (layoutID === INVALID_ID) return null;
         const setData = this._layoutGraph.getLayout(layoutID).getSet(frequency);
-        return setData ? this._getOrCreateSetInfo(setData, storageFormatOverrides, samplingOverrides).layout : null;
+        return setData
+            ? this._getOrCreateSetInfo(setData, storageFormatOverrides, samplingOverrides, frequency === UpdateFrequency.PER_INSTANCE).layout
+            : null;
     }
 
     public getPipelineLayout (
@@ -609,9 +641,9 @@ export class WebGPUSceneBridge
         }
 
         const set1 = set1Data
-            ? this._getOrCreateSetInfo(set1Data, storageFormatOverrides, samplingOverrides?.get(UpdateFrequency.PER_BATCH)) : emptySet;
+            ? this._getOrCreateSetInfo(set1Data, storageFormatOverrides, samplingOverrides?.get(UpdateFrequency.PER_BATCH), false) : emptySet;
         const set2 = set2Data
-            ? this._getOrCreateSetInfo(set2Data, storageFormatOverrides, samplingOverrides?.get(UpdateFrequency.PER_INSTANCE)) : emptySet;
+            ? this._getOrCreateSetInfo(set2Data, storageFormatOverrides, samplingOverrides?.get(UpdateFrequency.PER_INSTANCE), true) : emptySet;
         const key = `${this.uidOf(set0)}|${set1.layoutUID}|${set2.layoutUID}|${this.uidOf(set3)}`;
         let pipelineLayout = this._pipelineLayoutCache.get(key);
         if (!pipelineLayout) {
@@ -647,7 +679,9 @@ export class WebGPUSceneBridge
         samplingOverrides?: WebGPUTextureSamplingOverrides,
     ): number {
         const setData = this._getProgramSetData(phaseID, programName, frequency);
-        return setData ? this._getOrCreateSetInfo(setData, storageFormatOverrides, samplingOverrides).dynamicOffsetCount : 0;
+        return setData
+            ? this._getOrCreateSetInfo(setData, storageFormatOverrides, samplingOverrides, frequency === UpdateFrequency.PER_INSTANCE).dynamicOffsetCount
+            : 0;
     }
 
     public extractBindGroup (
@@ -660,14 +694,28 @@ export class WebGPUSceneBridge
         return this.extractBindGroupForSet(frequency === UpdateFrequency.PER_BATCH ? info.set1 : info.set2, descriptorSet);
     }
 
-    public extractBindGroupForSet (setInfo: WebGPUCompiledSetInfo, descriptorSet?: DescriptorSet | null): GPUBindGroup {
+    public extractBindGroupForSet (setInfo: WebGPUCompiledSetInfo, descriptorSet?: DescriptorSet | null, useLocalPool = false): GPUBindGroup {
         if (setInfo.isEmpty) return this.getEmptyBindGroup();
+        const pool = useLocalPool ? this._localPool : null;
+        if (pool && setInfo.isPureLocalSet) {
+            const cachedPure = this._pureLocalBindGroups.get(setInfo.layoutUID);
+            if (cachedPure && cachedPure.version === pool.version) {
+                return cachedPure.group;
+            }
+            const group = this.device.createBindGroup({
+                layout: setInfo.layout,
+                entries: [{ binding: setInfo.localBinding, resource: { buffer: pool.gpuBuffer, offset: 0, size: pool.bindingSize } }],
+            });
+            this._pureLocalBindGroups.set(setInfo.layoutUID, { version: pool.version, group });
+            return group;
+        }
         const bindingVersion = descriptorSet && 'bindingVersion' in descriptorSet ? descriptorSet.bindingVersion : undefined;
         if (!descriptorSet || typeof bindingVersion !== 'number') {
-            return this._getFallbackBindGroup(setInfo, descriptorSet);
+            return this._getFallbackBindGroup(setInfo, descriptorSet, pool);
         }
 
         const { layout, layoutUID } = setInfo;
+        const poolVersion = pool ? pool.version : 0;
         let cachedSets = this._dsBindGroupCache.get(descriptorSet);
         if (!cachedSets) {
             cachedSets = [];
@@ -676,7 +724,7 @@ export class WebGPUSceneBridge
         let index = 0;
         while (index < cachedSets.length && cachedSets[index].layoutUID !== layoutUID) ++index;
         const cached = cachedSets[index];
-        if (cached && !cached.hasUnversioned && cached.bindingVersion === bindingVersion) {
+        if (cached && !cached.hasUnversioned && cached.bindingVersion === bindingVersion && cached.poolVersion === poolVersion) {
             const tracked = cached.trackedResources;
             let valid = true;
             for (let i = 0; i < tracked.length; ++i) {
@@ -699,12 +747,13 @@ export class WebGPUSceneBridge
 
         const trackedResources: TrackedSlotResource[] = [];
         const trackedSamplers: TrackedSampler[] = [];
-        const hasUnversioned = this._resolveBindGroupEntries(setInfo, descriptorSet, trackedResources, trackedSamplers);
+        const hasUnversioned = this._resolveBindGroupEntries(setInfo, descriptorSet, trackedResources, trackedSamplers, pool);
         const group = this.device.createBindGroup({ layout, entries: this._bgEntriesScratch });
         this._bgEntriesScratch.length = 0;
         cachedSets[index] = {
             layoutUID,
             bindingVersion,
+            poolVersion,
             hasUnversioned,
             group,
             trackedResources,
@@ -715,7 +764,7 @@ export class WebGPUSceneBridge
 
     private _resolveBindGroupEntries (
         setInfo: WebGPUCompiledSetInfo, descriptorSet: DescriptorSet | null | undefined, trackedResources?: TrackedSlotResource[],
-        trackedSamplers?: TrackedSampler[],
+        trackedSamplers?: TrackedSampler[], localPool?: WebGPULocalUniformPool | null,
     ): boolean {
         const entries = this._bgEntriesScratch;
         entries.length = 0;
@@ -725,13 +774,17 @@ export class WebGPUSceneBridge
             let resource: GPUBindingResource;
             let source: object | null | undefined;
             if (slot.kind === 'buffer') {
-                source = descriptorSet?.getBuffer(binding);
-                const slice = this.unwrapBufferSlice(source);
-                const buffer = slice?.buffer ?? this.getDefaultStorageBuffer();
-                const offset = slice?.offset ?? 0;
-                let size = (slice && slice.size > 0) ? slice.size : Math.max(0, buffer.size - offset);
-                if (slot.isUniformBuffer) size = Math.min(size, this.device.limits?.maxUniformBufferBindingSize ?? 65536);
-                resource = { buffer, offset, size };
+                if (localPool && binding === setInfo.localBinding) {
+                    resource = { buffer: localPool.gpuBuffer, offset: 0, size: localPool.bindingSize };
+                } else {
+                    source = descriptorSet?.getBuffer(binding);
+                    const slice = this.unwrapBufferSlice(source);
+                    const buffer = slice?.buffer ?? this.getDefaultStorageBuffer();
+                    const offset = slice?.offset ?? 0;
+                    let size = (slice && slice.size > 0) ? slice.size : Math.max(0, buffer.size - offset);
+                    if (slot.isUniformBuffer) size = Math.min(size, this.device.limits?.maxUniformBufferBindingSize ?? 65536);
+                    resource = { buffer, offset, size };
+                }
             } else if (slot.kind === 'sampler') {
                 const sampler = descriptorSet?.getSampler(slot.samplerGfxBinding);
                 if (sampler && trackedSamplers) trackedSamplers.push(captureTrackedSampler(sampler));
@@ -754,8 +807,10 @@ export class WebGPUSceneBridge
         return hasUnversioned;
     }
 
-    private _getFallbackBindGroup (setInfo: WebGPUCompiledSetInfo, descriptorSet?: DescriptorSet | null): GPUBindGroup {
-        this._resolveBindGroupEntries(setInfo, descriptorSet);
+    private _getFallbackBindGroup (
+        setInfo: WebGPUCompiledSetInfo, descriptorSet?: DescriptorSet | null, localPool?: WebGPULocalUniformPool | null,
+    ): GPUBindGroup {
+        this._resolveBindGroupEntries(setInfo, descriptorSet, undefined, undefined, localPool);
         const { layout, layoutUID, slots } = setInfo;
         const entries = this._bgEntriesScratch;
         const uids = this._bgUidsScratch;
@@ -796,27 +851,35 @@ export class WebGPUSceneBridge
         setData: DescriptorSetData,
         storageFormatOverrides?: ReadonlyMap<number, GPUTextureFormat>,
         samplingOverrides?: WebGPUTextureSamplingOverrides,
+        isLocalSet = false,
     ): WebGPUCompiledSetInfo {
+        const useDynamicLocal = isLocalSet && this._localPool !== null;
         let key = String(this.uidOf(setData));
+        if (useDynamicLocal) key += '|L';
         if (storageFormatOverrides?.size) key += `|${storageFormatOverridesKey(storageFormatOverrides)}`;
         if (samplingOverrides?.size) key += `;${textureSamplingOverridesKey(samplingOverrides)}`;
         let setInfo = this._bglCache.get(key);
         if (!setInfo) {
-            const entries = this._buildBGLEntries(setData.descriptorSetLayoutData, storageFormatOverrides, samplingOverrides);
-            setInfo = entries.length ? this._compileSetInfo(entries) : this._getEmptySetInfo();
+            const built = this._buildBGLEntries(setData.descriptorSetLayoutData, storageFormatOverrides, samplingOverrides, useDynamicLocal);
+            setInfo = built.entries.length ? this._compileSetInfo(built.entries, built.localBinding) : this._getEmptySetInfo();
             this._bglCache.set(key, setInfo);
         }
         return setInfo;
     }
 
-    private _compileSetInfo (entries: GPUBindGroupLayoutEntry[]): WebGPUCompiledSetInfo {
+    private _compileSetInfo (entries: GPUBindGroupLayoutEntry[], localBinding = -1): WebGPUCompiledSetInfo {
         const layout = this.device.createBindGroupLayout({ entries });
         let dynamicOffsetCount = 0;
+        let localDynamicSlotIndex = -1;
+        const dynamicBindings: number[] = [];
         const slots: CompiledSlotMeta[] = [];
         for (const entry of entries) {
             const { binding, buffer, sampler, storageTexture, texture } = entry;
             if (buffer) {
-                if (buffer.hasDynamicOffset) ++dynamicOffsetCount;
+                if (buffer.hasDynamicOffset) {
+                    ++dynamicOffsetCount;
+                    dynamicBindings.push(binding);
+                }
                 slots.push({ binding, kind: 'buffer', isUniformBuffer: buffer.type === 'uniform' });
             } else if (sampler) {
                 const samplerOptions = sampler.type === 'comparison' ? SAMPLER_OPT_COMPARISON
@@ -833,15 +896,31 @@ export class WebGPUSceneBridge
                 });
             }
         }
-        return { layout, layoutUID: this.uidOf(layout), isEmpty: false, dynamicOffsetCount, slots };
+        if (localBinding >= 0) {
+            dynamicBindings.sort((a, b) => a - b);
+            localDynamicSlotIndex = dynamicBindings.indexOf(localBinding);
+        }
+        const isPureLocalSet = localDynamicSlotIndex === 0 && slots.length === 1;
+        return {
+            layout,
+            layoutUID: this.uidOf(layout),
+            isEmpty: false,
+            dynamicOffsetCount,
+            localDynamicSlotIndex,
+            localBinding,
+            isPureLocalSet,
+            slots,
+        };
     }
 
     private _buildBGLEntries (
         layoutData: DescriptorSetLayoutData,
         storageFormatOverrides?: ReadonlyMap<number, GPUTextureFormat>,
         samplingOverrides?: WebGPUTextureSamplingOverrides,
-    ): GPUBindGroupLayoutEntry[] {
+        useDynamicLocal = false,
+    ): { entries: GPUBindGroupLayoutEntry[]; localBinding: number } {
         const entries: GPUBindGroupLayoutEntry[] = [];
+        let localBinding = -1;
         const { descriptorBlocks, bindingMap } = layoutData;
         for (const block of descriptorBlocks) {
             const visibility = gfxStageToGPUShaderStage(block.visibility);
@@ -849,9 +928,12 @@ export class WebGPUSceneBridge
                 const desc = block.descriptors[i];
                 const binding = bindingMap.get(desc.descriptorID) ?? (block.offset + i);
                 switch (block.type) {
-                case DescriptorTypeOrder.UNIFORM_BUFFER:
-                    entries.push({ binding, visibility, buffer: { type: 'uniform', hasDynamicOffset: false } });
+                case DescriptorTypeOrder.UNIFORM_BUFFER: {
+                    const isDynamicLocal = useDynamicLocal && this._layoutGraph.valueNames[desc.descriptorID] === 'CCLocal';
+                    if (isDynamicLocal) localBinding = binding;
+                    entries.push({ binding, visibility, buffer: { type: 'uniform', hasDynamicOffset: isDynamicLocal } });
                     break;
+                }
                 case DescriptorTypeOrder.DYNAMIC_UNIFORM_BUFFER:
                     entries.push({ binding, visibility, buffer: { type: 'uniform', hasDynamicOffset: true } });
                     break;
@@ -926,7 +1008,7 @@ export class WebGPUSceneBridge
                 }
             }
         }
-        return entries;
+        return { entries, localBinding };
     }
 
     public resolveSampledTextureFormat (blockFormat: Format, descriptorID: number): GPUTextureFormat | null {
@@ -1422,6 +1504,7 @@ export class WebGPUSceneBridge
             this._defaultStorageBuffer = null;
         }
         this._bglCache.clear();
+        this._pureLocalBindGroups.clear();
         this._dsBindGroupCache = new WeakMap();
         this._fallbackBindGroups.clear();
         this._emptyBindGroup = null;
@@ -1435,5 +1518,6 @@ export class WebGPUSceneBridge
         this._unwrappedTextureViews = new WeakMap();
         this._emptySetInfo = null;
         this._resourceTable = null;
+        this._localPool = null;
     }
 }
