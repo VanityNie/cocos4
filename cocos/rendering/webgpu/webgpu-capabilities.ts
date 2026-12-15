@@ -24,7 +24,15 @@
 
 export interface WebGPUCapabilities {
     readonly float32Filterable: boolean;
+    readonly float32Blendable: boolean;
+    readonly depth32FloatStencil8: boolean;
     readonly minUniformBufferOffsetAlignment: number;
+    readonly minStorageBufferOffsetAlignment: number;
+    readonly maxUniformBufferBindingSize: number;
+    readonly maxStorageBufferBindingSize: number;
+    readonly maxDynamicUniformBuffersPerPipelineLayout: number;
+    readonly maxDynamicStorageBuffersPerPipelineLayout: number;
+    readonly maxColorAttachments: number;
     readonly maxBufferSize: number;
     readonly maxBindGroups: number;
 }
@@ -33,7 +41,15 @@ export function createWebGPUCapabilities (device: GPUDevice): WebGPUCapabilities
     const { features, limits } = device;
     return {
         float32Filterable: features?.has?.('float32-filterable') ?? false,
+        float32Blendable: features?.has?.('float32-blendable') ?? false,
+        depth32FloatStencil8: features?.has?.('depth32float-stencil8') ?? false,
         minUniformBufferOffsetAlignment: limits?.minUniformBufferOffsetAlignment ?? 256,
+        minStorageBufferOffsetAlignment: limits?.minStorageBufferOffsetAlignment ?? 256,
+        maxUniformBufferBindingSize: limits?.maxUniformBufferBindingSize ?? 65536,
+        maxStorageBufferBindingSize: limits?.maxStorageBufferBindingSize ?? 128 * 1024 * 1024,
+        maxDynamicUniformBuffersPerPipelineLayout: limits?.maxDynamicUniformBuffersPerPipelineLayout ?? 8,
+        maxDynamicStorageBuffersPerPipelineLayout: limits?.maxDynamicStorageBuffersPerPipelineLayout ?? 4,
+        maxColorAttachments: limits?.maxColorAttachments ?? 8,
         maxBufferSize: limits?.maxBufferSize ?? 256 * 1024 * 1024,
         maxBindGroups: limits?.maxBindGroups ?? 4,
     };

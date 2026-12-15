@@ -999,7 +999,7 @@ export class WebGPUPassBindingTable {
 
         let n = 2;
         const uboBlocks = schema.uboBlocks;
-        const maxUboSize = this._host.device.limits?.maxUniformBufferBindingSize ?? 65536;
+        const maxUboSize = this._capabilities.maxUniformBufferBindingSize;
         for (let blockIndex = 0; blockIndex < uboBlocks.length; ++blockIndex) {
             const extSlice = this._resolvedUboBufs[blockIndex];
             const block = uboBlocks[blockIndex];
@@ -1100,7 +1100,7 @@ export class WebGPUPassBindingTable {
                     resource: {
                         buffer: extSlice.buffer,
                         offset: extSlice.offset,
-                        size: Math.min(extSlice.size > 0 ? extSlice.size : byteSize, this._host.device.limits?.maxUniformBufferBindingSize ?? 65536),
+                        size: Math.min(extSlice.size > 0 ? extSlice.size : byteSize, this._capabilities.maxUniformBufferBindingSize),
                     },
                 });
             } else {
