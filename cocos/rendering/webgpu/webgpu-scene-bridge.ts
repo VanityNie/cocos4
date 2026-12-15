@@ -813,7 +813,7 @@ export class WebGPUSceneBridge
                     const buffer = slice?.buffer ?? this.getDefaultStorageBuffer();
                     const offset = slice?.offset ?? 0;
                     let size = (slice && slice.size > 0) ? slice.size : Math.max(0, buffer.size - offset);
-                    if (slot.isUniformBuffer) size = Math.min(size, this.device.limits?.maxUniformBufferBindingSize ?? 65536);
+                    if (slot.isUniformBuffer) size = Math.min(size, this.capabilities.maxUniformBufferBindingSize);
                     resource = { buffer, offset, size };
                 }
             } else if (slot.kind === 'sampler') {
