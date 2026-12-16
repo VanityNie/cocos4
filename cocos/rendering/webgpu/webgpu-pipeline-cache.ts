@@ -22,6 +22,9 @@
  THE SOFTWARE.
 */
 
+import { DEBUG } from 'internal:constants';
+import { warn } from '../../core/platform/debug';
+
 export interface IWebGPUPipelineHost {
     readonly device: GPUDevice;
     uidOf (obj: object): number;
@@ -99,6 +102,7 @@ export interface WebGPURenderPipelineEntry {
     readonly stencilRef: number;
     readonly hasDepthStencil: boolean;
     readonly topology: GPUPrimitiveTopology;
+    readonly defaultVertexSlot: number;
 }
 
 export interface WebGPUComputePipelineEntry {
@@ -106,6 +110,11 @@ export interface WebGPUComputePipelineEntry {
 }
 
 const DEFAULT_BLEND: WebGPUBlendTargetDesc = { blend: false, writeMask: 0xF };
+
+function defaultAttrFormat (shaderFormat: GPUVertexFormat): GPUVertexFormat {
+    return shaderFormat.startsWith('uint') ? 'uint32'
+        : shaderFormat.startsWith('sint') ? 'sint32' : 'float32';
+}
 
 interface PipelineEntry<T> {
     readonly value: T;
@@ -153,6 +162,8 @@ export class WebGPUPipelineCache {
     private readonly _attrOffsets: number[] = [];
     private readonly _attrFormats: GPUVertexFormat[] = [];
     private readonly _slotCounts: number[] = [];
+    private readonly _warnedMissingAttrs = new Set<string>();
+    private _defaultVertexSlot = -1;
     private _sig = new Int32Array(64);
     private _sigLen = 0;
     private _serial = 0;
@@ -179,7 +190,8 @@ export class WebGPUPipelineCache {
         const stripIndexFormat = topology === 'line-strip' || topology === 'triangle-strip' ? state.stripIndexFormat : undefined;
         const isTriangle = topology === 'triangle-list' || topology === 'triangle-strip';
         const alphaToCoverageEnabled = state.alphaToCoverageEnabled === true && sampleCount > 1 && Boolean(fragmentModule) && colorFormats.length > 0;
-        const slotCount = this._resolveVertexStreams(attributes, vertexStreams);
+        const slotCount = this._resolveVertexStreams(vertexUID, attributes, vertexStreams);
+        const defaultVertexSlot = this._defaultVertexSlot;
 
         const hasDepth = dsFmt !== null && dsFmt !== 'stencil8';
         const hasStencil = dsFmt !== null && hasStencilAspect(dsFmt);
@@ -238,8 +250,9 @@ export class WebGPUPipelineCache {
             const count = this._slotCounts[s];
             this._word(count);
             if (!count) continue;
-            this._word(vertexStreams[s].arrayStride);
-            this._str(vertexStreams[s].stepMode);
+            const isDefault = s === defaultVertexSlot;
+            this._word(isDefault ? 0 : vertexStreams[s].arrayStride);
+            this._str(isDefault ? 'vertex' : vertexStreams[s].stepMode);
             for (let i = 0; i < attributes.length; ++i) {
                 if (this._attrSlots[i] === s) {
                     this._word(attributes[i].location);
@@ -258,7 +271,12 @@ export class WebGPUPipelineCache {
         for (let i = 0; i < attributes.length; ++i) {
             const s = this._attrSlots[i];
             if (s < 0) continue;
-            const buf = buffers[s] ?? (buffers[s] = { arrayStride: vertexStreams[s].arrayStride, stepMode: vertexStreams[s].stepMode, attributes: [] });
+            const isDefault = s === defaultVertexSlot;
+            const buf = buffers[s] ?? (buffers[s] = {
+                arrayStride: isDefault ? 0 : vertexStreams[s].arrayStride,
+                stepMode: isDefault ? 'vertex' : vertexStreams[s].stepMode,
+                attributes: [],
+            });
             buf.attributes.push({ shaderLocation: attributes[i].location, offset: this._attrOffsets[i], format: this._attrFormats[i] });
         }
 
@@ -297,7 +315,7 @@ export class WebGPUPipelineCache {
             };
         }
         const pipeline = this._host.device.createRenderPipeline(descriptor);
-        const entry: WebGPURenderPipelineEntry = { pipeline, stencilRef, hasDepthStencil: dsFmt !== null, topology };
+        const entry: WebGPURenderPipelineEntry = { pipeline, stencilRef, hasDepthStencil: dsFmt !== null, topology, defaultVertexSlot };
         const boundUIDs = layout === 'auto' ? [vertexUID] : [layoutUID, vertexUID];
         if (fragmentModule) boundUIDs.push(fragmentUID);
         this._store(this._render, hash, entry, boundUIDs);
@@ -341,6 +359,7 @@ export class WebGPUPipelineCache {
         this._render.clear();
         this._compute.clear();
         this._stringIDs.clear();
+        this._warnedMissingAttrs.clear();
         this._serial = 0;
     }
 
@@ -381,23 +400,23 @@ export class WebGPUPipelineCache {
         this._str(minMax ? 'one' : dst);
     }
 
-    private _resolveVertexStreams (attributes: readonly WebGPUShaderAttribute[], streams: readonly WebGPUVertexStreamLayout[]): number {
+    private _resolveVertexStreams (
+        vertexUID: number,
+        attributes: readonly WebGPUShaderAttribute[],
+        streams: readonly WebGPUVertexStreamLayout[],
+    ): number {
         const counts = this._slotCounts;
-        for (let i = 0; i < streams.length; ++i) counts[i] = 0;
+        for (let i = 0; i <= streams.length; ++i) counts[i] = 0;
         let slotCount = 0;
+        let defaultVertexSlot = -1;
+        const maxVertexBuffers = this._host.device.limits?.maxVertexBuffers ?? 8;
         for (let i = 0; i < attributes.length; ++i) {
-            const { name, byteSize, format } = attributes[i];
+            const { name, format } = attributes[i];
             let slot = -1;
             let offset = 0;
             let resolvedFormat = format;
-            let vertexFallback = -1;
-            let anyFallback = -1;
             for (let j = 0; j < streams.length && slot < 0; ++j) {
                 const stream = streams[j];
-                if (stream.arrayStride >= byteSize) {
-                    if (anyFallback < 0) anyFallback = j;
-                    if (vertexFallback < 0 && stream.stepMode === 'vertex') vertexFallback = j;
-                }
                 for (let k = 0; k < stream.attributes.length; ++k) {
                     const attr = stream.attributes[k];
                     if (attr.name === name) {
@@ -410,14 +429,31 @@ export class WebGPUPipelineCache {
                 this._attrSlots[i] = -1;
                 continue;
             }
-            if (slot < 0) slot = vertexFallback >= 0 ? vertexFallback : anyFallback;
-            if (slot < 0) throw new Error(`No WebGPU vertex stream for shader attribute: ${name}`);
+            if (slot < 0) {
+                const dummySlot = streams.length;
+                if (dummySlot >= maxVertexBuffers) {
+                    throw new Error(`No free WebGPU vertex buffer slot for missing shader attribute: ${name}`);
+                }
+                slot = dummySlot;
+                offset = 0;
+                resolvedFormat = defaultAttrFormat(format);
+                defaultVertexSlot = dummySlot;
+                if (DEBUG) {
+                    const available = streams.map((s) => s.attributes.map((a) => a.name).join(',')).join('|');
+                    const warnKey = `${vertexUID}:${name}:${available}`;
+                    if (!this._warnedMissingAttrs.has(warnKey)) {
+                        this._warnedMissingAttrs.add(warnKey);
+                        warn(`WebGPU shader attribute "${name}" (${format}) is missing from vertex streams [${available}]; binding default ${resolvedFormat} slot ${dummySlot}.`);
+                    }
+                }
+            }
             ++counts[slot];
             if (slot + 1 > slotCount) slotCount = slot + 1;
             this._attrSlots[i] = slot;
             this._attrOffsets[i] = offset;
             this._attrFormats[i] = resolvedFormat;
         }
+        this._defaultVertexSlot = defaultVertexSlot;
         return slotCount;
     }
 

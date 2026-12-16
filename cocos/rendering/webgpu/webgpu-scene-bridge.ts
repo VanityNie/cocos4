@@ -109,6 +109,7 @@ const TEX_USAGE_SAMPLED = 0x04;
 const TEX_USAGE_STORAGE = 0x08;
 const TEX_USAGE_RENDER_ATTACHMENT = 0x10;
 const BUF_USAGE_COPY_DST = 0x08;
+const BUF_USAGE_VERTEX = 0x20;
 const BUF_USAGE_UNIFORM = 0x40;
 const BUF_USAGE_STORAGE = 0x80;
 
@@ -411,6 +412,8 @@ export class WebGPUSceneBridge
     private readonly _defaultTextures = new Map<string, GPUTexture>();
     private readonly _defaultViews = new Map<string, GPUTextureView>();
     private _defaultStorageBuffer: GPUBuffer | null = null;
+    private _defaultVertexBuffer: GPUBuffer | null = null;
+    private _defaultVertexBufferSlice: WebGPUBufferSlice | null = null;
 
     private _unwrappedTextureViews = new WeakMap<GPUTexture, UnwrappedTextureViewEntry[]>();
     private readonly _graphicsProgramCache = new WeakMap<object, WebGPUGraphicsProgramDesc>();
@@ -1268,6 +1271,19 @@ export class WebGPUSceneBridge
         return this._defaultStorageBuffer;
     }
 
+    public getDefaultVertexBufferSlice (): WebGPUBufferSlice {
+        if (!this._defaultVertexBufferSlice) {
+            const buffer = this.device.createBuffer({
+                size: 16,
+                usage: BUF_USAGE_VERTEX,
+                label: 'default:vertex-buffer',
+            });
+            this._defaultVertexBuffer = buffer;
+            this._defaultVertexBufferSlice = { buffer, offset: 0, size: 16 };
+        }
+        return this._defaultVertexBufferSlice;
+    }
+
     private _defaultFormatForSampleType (sampleType: GPUTextureSampleType, multisampled = false): GPUTextureFormat {
         switch (sampleType) {
         case 'depth': return 'depth24plus';
@@ -1533,6 +1549,11 @@ export class WebGPUSceneBridge
         if (this._defaultStorageBuffer) {
             this._defaultStorageBuffer.destroy();
             this._defaultStorageBuffer = null;
+        }
+        if (this._defaultVertexBuffer) {
+            this._defaultVertexBuffer.destroy();
+            this._defaultVertexBuffer = null;
+            this._defaultVertexBufferSlice = null;
         }
         this._bglCache.clear();
         this._pureLocalBindGroups.clear();
