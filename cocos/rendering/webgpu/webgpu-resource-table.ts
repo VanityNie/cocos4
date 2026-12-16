@@ -416,8 +416,8 @@ export class WebGPUResourceTable {
     public acquirePersistentBuffer (name: string, desc: WebGPUBufferDesc): GPUBuffer {
         const size = Math.max(4, Math.ceil(desc.size / 4) * 4);
         const prev = this._buffers.persistent.get(name);
-        if (prev && prev.bufSize === size) {
-            if (((prev.usage ?? 0) & desc.usage) === desc.usage) {
+        if (prev) {
+            if (prev.bufSize === size && ((prev.usage ?? 0) & desc.usage) === desc.usage) {
                 prev.logicalByteSize = desc.size;
                 return prev.resource;
             }
@@ -427,10 +427,15 @@ export class WebGPUResourceTable {
                 key: `${nextUsage}:${size}`, resource, bytes: size, usage: nextUsage, bufSize: size, logicalByteSize: desc.size,
             });
             this._buffers.notifyEviction(prev.resource);
-            this._pendingMigrations.push({ kind: 'buffer', source: prev.resource, target: resource, size, oldBytes: prev.bytes });
+            this._pendingMigrations.push({
+                kind: 'buffer',
+                source: prev.resource,
+                target: resource,
+                size: Math.min(prev.bufSize ?? prev.bytes, size),
+                oldBytes: prev.bytes,
+            });
             return resource;
         }
-        this.removePersistentBuffer(name);
         const createdUsage = desc.usage | GPU_BUF_COPY_SRC | GPU_BUF_COPY_DST;
         const resource = this._createBuffer({ ...desc, usage: createdUsage }, size);
         this._buffers.persistent.set(name, {
