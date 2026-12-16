@@ -372,7 +372,7 @@ export class WebGPUDrawRecorder {
             this._stencilRef = entry.stencilRef;
         }
         this._bindDrawGroups(encoder, pass, local, bindings, layoutInfo, localOffsets, localPoolOffset);
-        this._bindBuffers(draw);
+        this._bindBuffers(draw, entry.defaultVertexSlot);
         return entry.topology;
     }
 
@@ -493,7 +493,7 @@ export class WebGPUDrawRecorder {
         binding.count = count;
     }
 
-    private _bindBuffers (draw: WebGPUExtractedDrawBindings): void {
+    private _bindBuffers (draw: WebGPUExtractedDrawBindings, defaultVertexSlot = -1): void {
         const encoder = this._renderPass;
         for (let i = 0; i < draw.vertexBuffers.length; ++i) {
             const buffer = draw.vertexBuffers[i];
@@ -502,6 +502,14 @@ export class WebGPUDrawRecorder {
             if (buffer) encoder.setVertexBuffer(i, buffer.buffer, buffer.offset, buffer.size);
             else encoder.setVertexBuffer(i, null);
             this._vertexBuffers[i] = buffer;
+        }
+        if (defaultVertexSlot >= 0) {
+            const fallback = this._bridge.getDefaultVertexBufferSlice();
+            const prev = this._vertexBuffers[defaultVertexSlot];
+            if (fallback.buffer !== prev?.buffer || fallback.offset !== prev?.offset || fallback.size !== prev?.size) {
+                encoder.setVertexBuffer(defaultVertexSlot, fallback.buffer, fallback.offset, fallback.size);
+                this._vertexBuffers[defaultVertexSlot] = fallback;
+            }
         }
         const { indexBuffer: buffer, indexFormat: format } = draw;
         const prev = this._indexBuffer;
