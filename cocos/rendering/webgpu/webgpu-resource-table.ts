@@ -106,6 +106,7 @@ export interface WebGPUResourceTableStats {
     buffersAliased: number;
     ttlEvictions: number;
     budgetEvictions: number;
+    poolCapEvictions: number;
     idleTextures: number;
     idleBuffers: number;
     estimatedIdleBytes: number;
@@ -156,6 +157,7 @@ export function composeTextureViewOptions (
 
 const MIN_BUFFER_BUCKET_BYTES = 256;
 const DEFAULT_MAX_IDLE_BYTES = 64 * 1024 * 1024;
+const DEFAULT_MIN_IDLE_FRAMES = 1;
 const GPU_TEX_COPY_SRC = 0x01;
 const GPU_TEX_COPY_DST = 0x02;
 const GPU_BUF_COPY_SRC = 0x04;
@@ -313,13 +315,14 @@ export class WebGPUResourceTable {
 
     public readonly stats: WebGPUResourceTableStats = {
         texturesCreated: 0, texturesAliased: 0, texturesSameResourceHits: 0, buffersCreated: 0, buffersAliased: 0,
-        ttlEvictions: 0, budgetEvictions: 0, idleTextures: 0, idleBuffers: 0, estimatedIdleBytes: 0,
+        ttlEvictions: 0, budgetEvictions: 0, poolCapEvictions: 0, idleTextures: 0, idleBuffers: 0, estimatedIdleBytes: 0,
     };
 
     private readonly _textures = resourceStore<GPUTexture>('texture', 'idleTextures', (texture) => this._evictTexture(texture));
     private readonly _buffers = resourceStore<GPUBuffer>('buffer', 'idleBuffers', (buffer) => this.onBufferEvict?.(buffer, this._host.uidOf(buffer)));
     private readonly _leased: PoolEntry<Resource>[] = [];
     private readonly _idle = new Set<PoolEntry<Resource>>();
+    private readonly _evictScratch: PoolEntry<Resource>[] = [];
     private readonly _pendingMigrations: WebGPUPersistentMigration[] = [];
     private readonly _ownedTextures = new WeakSet<GPUTexture>();
     private readonly _textureViews = new Map<number, { texture: GPUTexture; views: TextureViewEntry[] }>();
@@ -347,7 +350,7 @@ export class WebGPUResourceTable {
         this._serial = serial;
         const stats = this.stats;
         stats.texturesCreated = stats.texturesAliased = stats.texturesSameResourceHits = 0;
-        stats.buffersCreated = stats.buffersAliased = stats.ttlEvictions = stats.budgetEvictions = 0;
+        stats.buffersCreated = stats.buffersAliased = stats.ttlEvictions = stats.budgetEvictions = stats.poolCapEvictions = 0;
     }
 
     public importTexture (name: string, texture: GPUTexture, viewOptions?: WebGPUTextureViewOptions): GPUTexture {
@@ -593,7 +596,13 @@ export class WebGPUResourceTable {
         this._leased.length = 0;
     }
 
-    public endFrameSweep (maxIdleFrames = 20, maxIdleEntries = 16, maxIdleBytes = DEFAULT_MAX_IDLE_BYTES): void {
+    public endFrameSweep (
+        maxIdleFrames = 20,
+        maxIdleEntries = 16,
+        maxIdleBytes = DEFAULT_MAX_IDLE_BYTES,
+        minIdleFrames = DEFAULT_MIN_IDLE_FRAMES,
+        maxPoolBytes = Number.POSITIVE_INFINITY,
+    ): void {
         this.resetFrameLeases();
         this._clearFrameNames();
         for (const [uid, { texture, views }] of this._textureViews) {
@@ -607,22 +616,52 @@ export class WebGPUResourceTable {
             if (!views.length) this._textureViews.delete(uid);
         }
         const stats = this.stats;
+        const protectFrames = Math.max(0, Math.min(minIdleFrames, maxIdleFrames));
+        const candidates = this._evictScratch;
+        candidates.length = 0;
+        let idleEntries = 0;
+        let idleBytes = 0;
         for (const entry of this._idle) {
-            if (entry.lastSerial >= this._serial) continue;
-            if (this._serial - entry.lastSerial > maxIdleFrames) {
+            const age = this._serial - entry.lastSerial;
+            if (age <= protectFrames) continue;
+            if (age > maxIdleFrames) {
                 entry.evict();
                 ++stats.ttlEvictions;
+                continue;
             }
+            ++idleEntries;
+            idleBytes += entry.bytes;
+            candidates.push(entry);
         }
 
-        if (this._idle.size <= maxIdleEntries && stats.estimatedIdleBytes <= maxIdleBytes) return;
-        const oldestFirst = Array.from(this._idle)
-            .filter((entry) => entry.lastSerial < this._serial)
-            .sort((a, b) => a.lastSerial - b.lastSerial || a.lastAccess - b.lastAccess);
-        for (const entry of oldestFirst) {
-            entry.evict();
-            ++stats.budgetEvictions;
-            if (this._idle.size <= maxIdleEntries && stats.estimatedIdleBytes <= maxIdleBytes) break;
+        if (idleEntries > maxIdleEntries || idleBytes > maxIdleBytes) {
+            const overBytes = idleBytes > maxIdleBytes;
+            candidates.sort((a, b) => (a.lastSerial - b.lastSerial)
+                || (overBytes ? b.bytes - a.bytes : a.lastAccess - b.lastAccess));
+            for (let i = 0; i < candidates.length; ++i) {
+                const entry = candidates[i];
+                entry.evict();
+                ++stats.budgetEvictions;
+                --idleEntries;
+                idleBytes -= entry.bytes;
+                if (idleEntries <= maxIdleEntries && idleBytes <= maxIdleBytes) break;
+            }
+        }
+        candidates.length = 0;
+
+        if (stats.estimatedIdleBytes > maxPoolBytes) {
+            for (const entry of this._idle) {
+                if (entry.lastSerial < this._serial) candidates.push(entry);
+            }
+            if (candidates.length) {
+                candidates.sort((a, b) => (a.lastSerial - b.lastSerial) || (b.bytes - a.bytes));
+                for (let i = 0; i < candidates.length; ++i) {
+                    candidates[i].evict();
+                    ++stats.poolCapEvictions;
+                    if (stats.estimatedIdleBytes <= maxPoolBytes) break;
+                }
+                candidates.length = 0;
+            }
         }
     }
 
@@ -647,6 +686,7 @@ export class WebGPUResourceTable {
         this._buffers.externalRefCount.clear();
         for (const { texture } of this._textureViews.values()) this._evictTexture(texture);
         this._colorSlots.length = this._colorAttachments.length = this._targetSignature.colorFormats.length = 0;
+        this._evictScratch.length = 0;
         this._depthStencilAttachment = undefined;
         delete this._passDescriptor.depthStencilAttachment;
         this._access = 0;
