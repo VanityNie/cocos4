@@ -27,7 +27,7 @@ import { DEBUG, EDITOR } from 'internal:constants';
 import { OS } from '../../../pal/system-info/enum-type';
 import { cclegacy, macro, Vec4 } from '../../core';
 import type {
-    BufferInfo, CommandBuffer, DescriptorSet, DescriptorSetLayout,
+    Buffer, BufferInfo, CommandBuffer, DescriptorSet, DescriptorSetLayout,
     Device, Swapchain, TextureInfo,
 } from '../../gfx';
 import {
@@ -168,6 +168,13 @@ export class WebGPUPipeline extends WebSetter implements Pipeline {
     public readonly macros: MacroRecord = {};
     public profiler: Model | null = null;
 
+    /** 启用后，渲染图创建的 Format.DEPTH 纹理使用 depth32float。 */
+    public depth32Float = false;
+
+    public get numIndirectDrawCalls (): number {
+        return this._nativeExecutor?.recorder.stats.indirectDrawCalls ?? 0;
+    }
+
     public globalDSManager!: GlobalDSManager;
     public descriptorSetLayout!: DescriptorSetLayout;
     public descriptorSet!: DescriptorSet;
@@ -180,7 +187,8 @@ export class WebGPUPipeline extends WebSetter implements Pipeline {
     private _lightingMode = LightingMode.DEFAULT;
     private _enableCpuLightCulling = true;
     private readonly _resourceUses: string[] = [];
-    private readonly _pendingRemovals: string[] = [];
+    private readonly _pendingRemovals = new Set<number>();
+    private readonly _retiredExternalBufferSlots: number[] = [];
     private readonly _retiredExternalTextureSlots: number[] = [];
     private _retiredResourceSeq = 0;
     private readonly _copyPassMat: Material = new Material();
@@ -351,6 +359,7 @@ export class WebGPUPipeline extends WebSetter implements Pipeline {
     public destroy (): boolean {
         this._inFrame = false;
         this._flushPendingRemovals();
+        this._retiredExternalBufferSlots.length = 0;
         this._retiredExternalTextureSlots.length = 0;
         this._nativeExecutor?.destroy();
         this._nativeExecutor = null;
@@ -471,9 +480,14 @@ export class WebGPUPipeline extends WebSetter implements Pipeline {
 
     public addBuffer (name: string, size: number, flags: ResourceFlags, residency: ResourceResidency, format = Format.UNKNOWN): number {
         const graph = this.resourceGraph;
+        if (residency === ResourceResidency.EXTERNAL) throw new Error(`Use addExternalBuffer to register "${name}".`);
         const id = graph.find(name);
         if (id !== graph.N) {
             const traits = graph.getTraits(id);
+            if (traits.residency === ResourceResidency.EXTERNAL
+                || (!graph.h(ResourceGraphValue.ManagedBuffer, id) && !graph.h(ResourceGraphValue.PersistentBuffer, id))) {
+                throw new Error(`Cannot register internal buffer "${name}": name is already used by another resource.`);
+            }
             if (traits.residency !== residency) {
                 if (traits.residency === ResourceResidency.PERSISTENT) {
                     this._nativeExecutor?.removePersistentResource(name);
@@ -579,6 +593,9 @@ export class WebGPUPipeline extends WebSetter implements Pipeline {
         const id = graph.find(name);
         if (id !== graph.N) {
             const traits = graph.getTraits(id);
+            if (traits.residency === ResourceResidency.EXTERNAL || graph.getDesc(id).dimension === ResourceDimension.BUFFER) {
+                throw new Error(`Cannot register internal texture "${name}": name is already used by another resource.`);
+            }
             if (traits.residency !== residency) {
                 if (traits.residency === ResourceResidency.PERSISTENT) {
                     this._nativeExecutor?.removePersistentResource(name);
@@ -941,6 +958,77 @@ export class WebGPUPipeline extends WebSetter implements Pipeline {
         );
     }
 
+    public addExternalBuffer (name: string, buffer: Buffer, flags: ResourceFlags): number {
+        const graph = this.resourceGraph;
+        const id = graph.find(name);
+        if (id !== graph.N) {
+            this._updateExternalBuffer(id, buffer, flags);
+            return id;
+        }
+        while (this._retiredExternalBufferSlots.length) {
+            const slot = this._retiredExternalBufferSlots.pop()!;
+            if (slot >= graph.nv() || !graph.h(ResourceGraphValue.PersistentBuffer, slot) || graph.numChildren(slot)) continue;
+            graph.setName(slot, name);
+            graph.value(ResourceGraphValue.PersistentBuffer, slot).buffer = buffer;
+            const desc = graph.getDesc(slot);
+            desc.width = buffer.size;
+            desc.flags = flags;
+            graph.getTraits(slot).residency = ResourceResidency.EXTERNAL;
+            graph.getStates(slot).states = 0;
+            ++graph.version;
+            return slot;
+        }
+        const desc = new ResourceDesc();
+        desc.dimension = ResourceDimension.BUFFER;
+        desc.width = buffer.size;
+        desc.flags = flags;
+        const added = graph.addVertex(
+            ResourceGraphValue.PersistentBuffer,
+            new PersistentBuffer(buffer),
+            name,
+            desc,
+            new ResourceTraits(ResourceResidency.EXTERNAL),
+            new ResourceStates(),
+            new SamplerInfo(),
+        );
+        ++graph.version;
+        return added;
+    }
+
+    public updateExternalBuffer (name: string, buffer: Buffer): void {
+        const graph = this.resourceGraph;
+        const id = graph.find(name);
+        if (id !== graph.N) this._updateExternalBuffer(id, buffer, graph.getDesc(id).flags);
+    }
+
+    private _updateExternalBuffer (id: number, buffer: Buffer, flags: ResourceFlags): void {
+        const graph = this.resourceGraph;
+        const name = graph.getName(id);
+        if (!graph.h(ResourceGraphValue.PersistentBuffer, id) || graph.getTraits(id).residency !== ResourceResidency.EXTERNAL) {
+            throw new Error(`Cannot register external buffer "${name}": name is already used by another resource.`);
+        }
+        this._pendingRemovals.delete(id);
+        const persistent = graph.value(ResourceGraphValue.PersistentBuffer, id);
+        const previous = persistent.buffer;
+        persistent.buffer = buffer;
+        const desc = graph.getDesc(id);
+        if (desc.width !== buffer.size || desc.flags !== flags) {
+            desc.width = buffer.size;
+            desc.flags = flags;
+            ++graph.version;
+        }
+        if (previous !== null) this._nativeExecutor?.unbindExternalBuffer(name);
+    }
+
+    public removeExternalBuffer (name: string): void {
+        const graph = this.resourceGraph;
+        const id = graph.find(name);
+        if (id === graph.N || !graph.h(ResourceGraphValue.PersistentBuffer, id)
+            || graph.getTraits(id).residency !== ResourceResidency.EXTERNAL) return;
+        if (this._inFrame) this._pendingRemovals.add(id);
+        else this._removeExternalNow(id);
+    }
+
     public addExternalTexture (name: string, texture: Texture, flags: ResourceFlags): number {
         const graph = this.resourceGraph;
         const existing = graph.find(name);
@@ -955,9 +1043,7 @@ export class WebGPUPipeline extends WebSetter implements Pipeline {
         while (this._retiredExternalTextureSlots.length > 0) {
             const slot = this._retiredExternalTextureSlots.pop()!;
             if (slot >= graph.nv() || !graph.h(ResourceGraphValue.PersistentTexture, slot)) continue;
-            let hasChild = false;
-            for (const _ of graph.children(slot)) { hasChild = true; break; }
-            if (hasChild) continue;
+            if (graph.numChildren(slot)) continue;
             graph.setName(slot, name);
             graph.value(ResourceGraphValue.PersistentTexture, slot).texture = texture;
             const slotDesc = graph.getDesc(slot);
@@ -991,13 +1077,11 @@ export class WebGPUPipeline extends WebSetter implements Pipeline {
     public updateExternalTexture (name: string, texture: Texture): void {
         const graph = this.resourceGraph;
         const id = graph.find(name);
-        if (id === graph.N) {
-            return;
+        if (id === graph.N) return;
+        if (!graph.h(ResourceGraphValue.PersistentTexture, id) || graph.getTraits(id).residency !== ResourceResidency.EXTERNAL) {
+            throw new Error(`Cannot register external texture "${name}": name is already used by another resource.`);
         }
-        const pending = this._pendingRemovals.indexOf(name);
-        if (pending !== -1) {
-            this._pendingRemovals.splice(pending, 1);
-        }
+        this._pendingRemovals.delete(id);
         const persistent = graph.value(ResourceGraphValue.PersistentTexture, id);
         const previous = persistent.texture;
         persistent.texture = texture;
@@ -1006,11 +1090,7 @@ export class WebGPUPipeline extends WebSetter implements Pipeline {
             ++graph.version;
         }
         if (previous) {
-            if (previous !== texture) {
-                this._nativeExecutor?.unbindExternalTexture(name, previous);
-            } else if (descChanged) {
-                this.invalidateExternalTexture(name, previous);
-            }
+            this._nativeExecutor?.unbindExternalTexture(name);
         }
     }
 
@@ -1033,45 +1113,35 @@ export class WebGPUPipeline extends WebSetter implements Pipeline {
         if (resID === graph.N || !graph.h(ResourceGraphValue.PersistentTexture, resID)) {
             return;
         }
-        if (this._inFrame) {
-            if (!this._pendingRemovals.includes(name)) {
-                this._pendingRemovals.push(name);
-            }
-        } else {
-            this._removeExternalTextureNow(name);
-        }
+        if (this._inFrame) this._pendingRemovals.add(resID);
+        else this._removeExternalNow(resID);
     }
 
-    private _removeExternalTextureNow (name: string): void {
+    private _removeExternalNow (resID: number): void {
         const graph = this.resourceGraph;
-        const resID = graph.find(name);
-        if (resID === graph.N || !graph.h(ResourceGraphValue.PersistentTexture, resID)) {
-            return;
-        }
-        const persistent = graph.value(ResourceGraphValue.PersistentTexture, resID);
-        const texture = persistent.texture;
-        if (texture) {
-            this._nativeExecutor?.unbindExternalTexture(name, texture);
+        const name = graph.getName(resID);
+        const isBuffer = graph.h(ResourceGraphValue.PersistentBuffer, resID);
+        if (isBuffer) {
+            const persistent = graph.value(ResourceGraphValue.PersistentBuffer, resID);
+            if (persistent.buffer) this._nativeExecutor?.unbindExternalBuffer(name);
+            persistent.buffer = null;
+        } else {
+            const persistent = graph.value(ResourceGraphValue.PersistentTexture, resID);
+            if (persistent.texture) this._nativeExecutor?.unbindExternalTexture(name);
             persistent.texture = null;
         }
         graph.getTraits(resID).residency = ResourceResidency.MANAGED;
         graph.setName(resID, `\0removed:${resID}:${++this._retiredResourceSeq}`);
-        let hasChild = false;
-        for (const _ of graph.children(resID)) { hasChild = true; break; }
-        if (!hasChild) {
-            this._retiredExternalTextureSlots.push(resID);
+        if (!graph.numChildren(resID)) {
+            const slots = isBuffer ? this._retiredExternalBufferSlots : this._retiredExternalTextureSlots;
+            slots.push(resID);
         }
         ++graph.version;
     }
 
     private _flushPendingRemovals (): void {
-        if (this._pendingRemovals.length === 0) {
-            return;
-        }
-        for (const name of this._pendingRemovals) {
-            this._removeExternalTextureNow(name);
-        }
-        this._pendingRemovals.length = 0;
+        for (const id of this._pendingRemovals) this._removeExternalNow(id);
+        this._pendingRemovals.clear();
     }
 
     public addShadingRateTexture (name: string, width: number, height: number, residency = ResourceResidency.MANAGED): number {

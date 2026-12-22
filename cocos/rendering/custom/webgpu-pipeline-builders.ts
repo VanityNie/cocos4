@@ -24,7 +24,7 @@
 
 import { DEBUG } from 'internal:constants';
 import { assert, cclegacy, RecyclePool } from '../../core';
-import type { Sampler } from '../../gfx';
+import type { InputAssembler, Sampler } from '../../gfx';
 import {
     Address, ClearFlagBit, Color, Filter, LoadOp, ResolveMode,
     SamplerInfo, ShaderStageFlagBit, StoreOp, Viewport,
@@ -34,6 +34,7 @@ import type { Camera, Model } from '../../render-scene/scene';
 import { Light, LightType } from '../../render-scene/scene';
 import type { Scene } from '../../scene-graph';
 import { Material } from '../../asset/assets';
+import { WebGPUDrawRecorder } from '../webgpu/webgpu-draw-recorder';
 import type {
     ComputePassBuilder, ComputeQueueBuilder, ComputeSubpassBuilder, MultisampleRenderPassBuilder,
     MultisampleRenderSubpassBuilder, RenderPassBuilder, RenderQueueBuilder, RenderSubpassBuilder, SceneBuilder,
@@ -438,6 +439,24 @@ export class WebGPURenderQueueBuilder extends WebGPUSetter implements RenderQueu
         if (!(sceneFlags & SceneFlags.SHADOW_CASTER)) {
             setShadowUBOView(blitSetter, camera, layoutName);
         }
+    }
+
+    public addDrawIndirect (
+        material: Material,
+        passID: number,
+        inputAssembler: InputAssembler,
+        indirectBufferName: string,
+        indirectOffset = 0,
+        drawCount = 1,
+        stride = 0,
+    ): void {
+        const step = WebGPUDrawRecorder.indirectStride(inputAssembler, indirectOffset, drawCount, stride);
+        if (!step) return;
+        // IA 自带 indirectBuffer 时会与本节点的间接参数叠加成两套语义。
+        if (inputAssembler.indirectBuffer) throw new Error('WebGPU addDrawIndirect InputAssembler must not own an indirectBuffer');
+        const pool = this._pipeline.framePool.graphObjects;
+        const draw = pool.createIndirectDraw(material, passID, inputAssembler, indirectBufferName, indirectOffset, drawCount, step);
+        this._pipeline.renderGraph.addVertex(RenderGraphValue.IndirectDraw, draw, 'IndirectDraw', '', pool.createRenderData(), !DEBUG, this._vertID);
     }
 
     public addDraw3D (camera: Camera, models: Model[], sceneFlags = SceneFlags.NON_BUILTIN): void {
