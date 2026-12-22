@@ -406,6 +406,8 @@ export function resolveTextureSampling (
 ): { sampleType: GPUTextureSampleType; samplerType: GPUSamplerBindingType } {
     if (isComparison) return { sampleType: 'depth', samplerType: 'comparison' };
     if (textureFormat === 'stencil8') return { sampleType: 'uint', samplerType: 'non-filtering' };
+    // Cocos 的 sampler2D 经 GLSL 编译后以 texture_2d<f32> 读取深度。
+    if (textureFormat === 'depth32float') return { sampleType: 'unfilterable-float', samplerType: 'non-filtering' };
     if (textureFormat && isDepthStencilFormat(textureFormat)) return { sampleType: 'depth', samplerType: 'non-filtering' };
     const sampleType = textureFormat && isUnfilterableFloatFormat(textureFormat, float32Filterable)
         ? 'unfilterable-float' : gfxSampleTypeToGPU(gfxSampleType, multisampled);
