@@ -805,6 +805,10 @@ struct RenderGraphVisitor : graph::DefaultDfsVisitor {
                 CC_EXPECTS(false);
         }
     }
+    void begin(const IndirectDraw& draw, RenderGraph::vertex_descriptor vertID) const {
+        std::ignore = draw;
+        std::ignore = vertID;
+    }
     void begin(const Dispatch& dispatch, RenderGraph::vertex_descriptor vertID) const {
         std::ignore = vertID;
         auto& programLib = *ctx.programLib;
@@ -960,6 +964,10 @@ struct RenderGraphVisitor : graph::DefaultDfsVisitor {
             }
         }
         std::ignore = pass;
+    }
+    void end(const IndirectDraw& pass, RenderGraph::vertex_descriptor vertID) const {
+        std::ignore = pass;
+        std::ignore = vertID;
     }
     void end(const Dispatch& pass, RenderGraph::vertex_descriptor vertID) const {
     }

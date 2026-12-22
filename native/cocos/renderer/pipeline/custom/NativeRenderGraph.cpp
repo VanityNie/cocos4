@@ -943,6 +943,24 @@ void NativeRenderQueueBuilder::addFullscreenQuad(
     CC_ENSURES(drawID != RenderGraph::null_vertex());
 }
 
+void NativeRenderQueueBuilder::addDrawIndirect(
+    Material *material, uint32_t passID, gfx::InputAssembler *inputAssembler,
+    const ccstd::string &indirectBufferName, uint32_t indirectOffset, uint32_t drawCount, uint32_t stride) {
+    CC_EXPECTS(material);
+    CC_EXPECTS(inputAssembler);
+    auto drawID = addVertex2(
+        IndirectDraw_{},
+        std::forward_as_tuple("IndirectDraw"),
+        std::forward_as_tuple(),
+        std::forward_as_tuple(),
+        std::forward_as_tuple(),
+        std::forward_as_tuple(material, passID, inputAssembler,
+                              ccstd::pmr::string(indirectBufferName, renderGraph->get_allocator()),
+                              indirectOffset, drawCount, stride),
+        *renderGraph, nodeID);
+    CC_ENSURES(drawID != RenderGraph::null_vertex());
+}
+
 void NativeRenderQueueBuilder::addCameraQuad(
     scene::Camera *camera, cc::Material *material, uint32_t passID,
     SceneFlags sceneFlags) {

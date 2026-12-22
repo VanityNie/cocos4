@@ -30,7 +30,7 @@
 /* eslint-disable max-len */
 import type { Material } from '../../asset/assets';
 import type { Mat4, Quat, Vec2, Vec4 } from '../../core/math';
-import type { Buffer, BufferInfo, ClearFlagBit, Color, CommandBuffer, DescriptorSet, DescriptorSetLayout, Device, Format, LoadOp, ResolveMode, SampleCount, Sampler, ShaderStageFlagBit, StoreOp, Swapchain, Texture, TextureInfo, TextureType, Viewport } from '../../gfx';
+import type { Buffer, BufferInfo, ClearFlagBit, Color, CommandBuffer, DescriptorSet, DescriptorSetLayout, Device, Format, InputAssembler, LoadOp, ResolveMode, SampleCount, Sampler, ShaderStageFlagBit, StoreOp, Swapchain, Texture, TextureInfo, TextureType, Viewport } from '../../gfx';
 import type { MacroRecord } from '../../render-scene/core/pass-utils';
 import type { RenderScene } from '../../render-scene/core/render-scene';
 import type { RenderWindow } from '../../render-scene/core/render-window';
@@ -535,6 +535,25 @@ export interface RenderQueueBuilder extends Setter {
         models: Model[],
         sceneFlags?: SceneFlags): void;
     /**
+     * @en Record indirect draw commands backed by a ResourceGraph buffer.
+     * @zh 录制基于ResourceGraph缓冲区的间接绘制命令
+     * @param material @en The material used for shading @zh 着色所需材质
+     * @param passID @en Material pass ID @zh 材质通道ID
+     * @param inputAssembler @en Static geometry VB/IB input assembler @zh 仅提供静态几何体VB/IB的输入装配器
+     * @param indirectBufferName @en Name of the indirect buffer in ResourceGraph @zh ResourceGraph中的间接绘制缓冲名
+     * @param indirectOffset @en Byte offset into the indirect buffer (4-byte aligned) @zh 间接缓冲字节偏移（4字节对齐）
+     * @param drawCount @en Number of indirect draw commands @zh 间接绘制命令条数
+     * @param stride @en Byte stride between indirect commands when drawCount > 1 @zh 多条间接命令间的字节步长
+     */
+    addDrawIndirect (
+        material: Material,
+        passID: number,
+        inputAssembler: InputAssembler,
+        indirectBufferName: string,
+        indirectOffset?: number,
+        drawCount?: number,
+        stride?: number): void;
+    /**
      * @beta Feature is under development
      */
     addDraw2D (camera: Camera): void;
@@ -844,6 +863,25 @@ export interface BasicPipeline extends PipelineRuntime {
      * @param size @en Size of the resource in bytes @zh 资源的大小
      */
     updateBuffer (name: string, size: number): void;
+    /**
+     * @en Add or update external buffer.
+     * @zh 添加或更新外部缓冲
+     * @param name @en Resource name @zh 资源名字
+     * @param buffer @en External unmanaged buffer @zh 外部不受管理的缓冲
+     * @param flags @en Flags of the resource @zh 资源的标志位
+     * @returns Resource ID
+     */
+    addExternalBuffer (
+        name: string,
+        buffer: Buffer,
+        flags: ResourceFlags): number;
+    /**
+     * @en Update external buffer information.
+     * @zh 更新外部缓冲信息
+     * @param name @en Resource name @zh 资源名字
+     * @param buffer @en External unmanaged buffer @zh 外部不受管理的缓冲
+     */
+    updateExternalBuffer (name: string, buffer: Buffer): void;
     /**
      * @en Add or update external texture.
      * Must be readonly.

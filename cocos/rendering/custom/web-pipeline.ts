@@ -25,7 +25,7 @@
 /* eslint-disable max-len */
 import { systemInfo } from 'pal/system-info';
 import { DEBUG, EDITOR } from 'internal:constants';
-import { DescriptorSetLayout, Device, Feature, Format, FormatFeatureBit, Sampler, Swapchain, Texture, ClearFlagBit, DescriptorSet, deviceManager, Viewport, API, CommandBuffer, Type, SamplerInfo, Filter, Address, DescriptorSetInfo, LoadOp, StoreOp, ShaderStageFlagBit, BufferInfo, TextureInfo, TextureType, ResolveMode, SampleCount, Color, ComparisonFunc, Buffer } from '../../gfx';
+import { DescriptorSetLayout, Device, Feature, Format, FormatFeatureBit, Sampler, Swapchain, Texture, ClearFlagBit, DescriptorSet, deviceManager, Viewport, API, CommandBuffer, Type, SamplerInfo, Filter, Address, DescriptorSetInfo, LoadOp, StoreOp, ShaderStageFlagBit, BufferInfo, TextureInfo, TextureType, ResolveMode, SampleCount, Color, ComparisonFunc, Buffer, InputAssembler } from '../../gfx';
 import { Vec4, macro, cclegacy, RecyclePool, Mat4, Quat, Vec2, assert } from '../../core';
 import { ResolveFlags, AccessType, AttachmentType, CopyPair, LightInfo, LightingMode, MovePair, QueueHint, RenderCommonObjectPool, ResolvePair, ResourceDimension, ResourceFlags, ResourceResidency, SceneFlags, UpdateFrequency, UploadPair } from './types';
 import { ComputePass, CopyPass, MovePass, RasterPass, RasterSubpass, RenderData, RenderGraph, RenderGraphValue, RenderQueue, RenderSwapchain, ResourceDesc, ResourceGraph, ResourceGraphValue, ResourceStates, ResourceTraits, SceneData, Subpass, PersistentBuffer, RenderGraphObjectPool, CullingFlags, ManagedResource, ManagedBuffer, BlitType } from './render-graph';
@@ -399,6 +399,12 @@ export class WebRenderQueueBuilder extends WebSetter implements RenderQueueBuild
             );
             if (!(sceneFlags & SceneFlags.SHADOW_CASTER)) setShadowUBOView(this, camera, layoutName);
         }
+    }
+    addDrawIndirect (
+        material: Material, passID: number, inputAssembler: InputAssembler, indirectBufferName: string,
+        indirectOffset = 0, drawCount = 1, stride = 0,
+    ): void {
+        throw new Error('WebPipeline (Basic) does not support indirect draw.');
     }
     addDraw2D (camera: Camera): void {
         const layoutName = this.getParentLayout();
@@ -1134,6 +1140,35 @@ export class WebPipeline extends WebSetter implements BasicPipeline {
 
     public updateBuffer (name: string, size: number): void {
         this.updateResource(name, Format.UNKNOWN, size, 0, 0, 0, 0, SampleCount.X1);
+    }
+
+    public addExternalBuffer (name: string, buffer: Buffer, flags: ResourceFlags): number {
+        const graph = this.resourceGraph;
+        const id = graph.find(name);
+        if (id !== graph.N) {
+            this.updateExternalBuffer(name, buffer);
+            graph.getDesc(id).flags = flags;
+            return id;
+        }
+        const desc = new ResourceDesc();
+        desc.dimension = ResourceDimension.BUFFER;
+        desc.width = buffer.size;
+        desc.flags = flags;
+        return graph.addVertex(
+            ResourceGraphValue.PersistentBuffer, new PersistentBuffer(buffer), name, desc,
+            new ResourceTraits(ResourceResidency.EXTERNAL), new ResourceStates(), new SamplerInfo(),
+        );
+    }
+
+    public updateExternalBuffer (name: string, buffer: Buffer): void {
+        const graph = this.resourceGraph;
+        const id = graph.find(name);
+        if (id === graph.N) return;
+        if (!graph.h(ResourceGraphValue.PersistentBuffer, id) || graph.getTraits(id).residency !== ResourceResidency.EXTERNAL) {
+            throw new Error(`Cannot register external buffer "${name}": name is already used by another resource.`);
+        }
+        graph.value(ResourceGraphValue.PersistentBuffer, id).buffer = buffer;
+        graph.getDesc(id).width = buffer.size;
     }
 
     public addExternalTexture (name: string, texture: Texture, flags: ResourceFlags): number {

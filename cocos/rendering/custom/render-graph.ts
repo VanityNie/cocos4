@@ -32,7 +32,7 @@ import { AccessFlagBit, ClearFlagBit, Color, Format, LoadOp, SampleCount, Shader
 import { AdjI, ED, InEI, OneInEI, OutE, OutEI } from './graph';
 import { AccessType, AttachmentType, ClearValueType, LightInfo, QueueHint, ResourceDimension, ResourceFlags, ResourceResidency, SceneFlags } from './types';
 import type { Material } from '../../asset/assets';
-import type { Buffer, Framebuffer, RenderPass, Sampler, SamplerInfo, Swapchain, Texture } from '../../gfx';
+import type { Buffer, Framebuffer, InputAssembler, RenderPass, Sampler, SamplerInfo, Swapchain, Texture } from '../../gfx';
 import type { RenderScene } from '../../render-scene/core/render-scene';
 import type { RenderWindow } from '../../render-scene/core/render-window';
 import type { Light, Model } from '../../render-scene/scene';
@@ -1028,6 +1028,50 @@ export class Blit {
     readonly models: Model[] = [];
 }
 
+export class IndirectDraw {
+    constructor (
+        material: Material | null = null,
+        passID = 0,
+        inputAssembler: InputAssembler | null = null,
+        indirectBufferName = '',
+        indirectOffset = 0,
+        drawCount = 1,
+        stride = 0,
+    ) {
+        this.material = material;
+        this.passID = passID;
+        this.inputAssembler = inputAssembler;
+        this.indirectBufferName = indirectBufferName;
+        this.indirectOffset = indirectOffset;
+        this.drawCount = drawCount;
+        this.stride = stride;
+    }
+    reset (
+        material: Material | null,
+        passID: number,
+        inputAssembler: InputAssembler | null,
+        indirectBufferName: string,
+        indirectOffset: number,
+        drawCount: number,
+        stride: number,
+    ): void {
+        this.material = material;
+        this.passID = passID;
+        this.inputAssembler = inputAssembler;
+        this.indirectBufferName = indirectBufferName;
+        this.indirectOffset = indirectOffset;
+        this.drawCount = drawCount;
+        this.stride = stride;
+    }
+    declare /*refcount*/ material: Material | null;
+    declare passID: number;
+    declare /*refcount*/ inputAssembler: InputAssembler | null;
+    declare indirectBufferName: string;
+    declare indirectOffset: number;
+    declare drawCount: number;
+    declare stride: number;
+}
+
 export class RenderData {
     reset (): void {
         if (this.constants.size) this.constants.clear();
@@ -1055,6 +1099,7 @@ export const enum RenderGraphValue {
     Queue,
     Scene,
     Blit,
+    IndirectDraw,
     Dispatch,
     Clear,
     Viewport,
@@ -1073,6 +1118,7 @@ export function getRenderGraphValueName (kind: RenderGraphValue): string {
     case RenderGraphValue.Queue: return 'Queue';
     case RenderGraphValue.Scene: return 'Scene';
     case RenderGraphValue.Blit: return 'Blit';
+    case RenderGraphValue.IndirectDraw: return 'IndirectDraw';
     case RenderGraphValue.Dispatch: return 'Dispatch';
     case RenderGraphValue.Clear: return 'Clear';
     case RenderGraphValue.Viewport: return 'Viewport';
@@ -1092,6 +1138,7 @@ export interface RenderGraphValueType {
     [RenderGraphValue.Queue]: RenderQueue;
     [RenderGraphValue.Scene]: SceneData;
     [RenderGraphValue.Blit]: Blit;
+    [RenderGraphValue.IndirectDraw]: IndirectDraw;
     [RenderGraphValue.Dispatch]: Dispatch;
     [RenderGraphValue.Clear]: ClearView[];
     [RenderGraphValue.Viewport]: Viewport;
@@ -1109,6 +1156,7 @@ export interface RenderGraphVisitor {
     queue(value: RenderQueue): unknown;
     scene(value: SceneData): unknown;
     blit(value: Blit): unknown;
+    indirectDraw(value: IndirectDraw): unknown;
     dispatch(value: Dispatch): unknown;
     clear(value: ClearView[]): unknown;
     viewport(value: Viewport): unknown;
@@ -1306,6 +1354,8 @@ export class RenderGraph implements BidirectionalGraph
             return visitor.scene(object as SceneData);
         case RenderGraphValue.Blit:
             return visitor.blit(object as Blit);
+        case RenderGraphValue.IndirectDraw:
+            return visitor.indirectDraw(object as IndirectDraw);
         case RenderGraphValue.Dispatch:
             return visitor.dispatch(object as Dispatch);
         case RenderGraphValue.Clear:
@@ -1434,6 +1484,7 @@ export class RenderGraphObjectPool {
         this.sd.reset(); // SceneData
         this.d.reset(); // Dispatch
         this.b.reset(); // Blit
+        this.id.reset(); // IndirectDraw
         this.rd1.reset(); // RenderData
         this.rg1.reset(); // RenderGraph
     }
@@ -1658,6 +1709,19 @@ export class RenderGraphObjectPool {
         v.reset(material, passID, sceneFlags, camera, blitType);
         return v;
     }
+    createIndirectDraw (
+        material: Material | null = null,
+        passID = 0,
+        inputAssembler: InputAssembler | null = null,
+        indirectBufferName = '',
+        indirectOffset = 0,
+        drawCount = 1,
+        stride = 0,
+    ): IndirectDraw {
+        const v = this.id.add(); // IndirectDraw
+        v.reset(material, passID, inputAssembler, indirectBufferName, indirectOffset, drawCount, stride);
+        return v;
+    }
     createRenderData (): RenderData {
         const v = this.rd1.add(); // RenderData
         v.reset();
@@ -1700,6 +1764,7 @@ export class RenderGraphObjectPool {
     private readonly sd: RecyclePool<SceneData> = createPool(SceneData);
     private readonly d: RecyclePool<Dispatch> = createPool(Dispatch);
     private readonly b: RecyclePool<Blit> = createPool(Blit);
+    private readonly id: RecyclePool<IndirectDraw> = createPool(IndirectDraw);
     private readonly rd1: RecyclePool<RenderData> = createPool(RenderData);
     private readonly rg1: RecyclePool<RenderGraph> = createPool(RenderGraph);
 }

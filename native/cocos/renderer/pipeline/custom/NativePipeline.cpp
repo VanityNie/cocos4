@@ -232,6 +232,54 @@ void NativePipeline::updateExternalTexture(const ccstd::string &name, gfx::Textu
         [](const auto & /*res*/) {});
 }
 
+uint32_t NativePipeline::addExternalBuffer(const ccstd::string &name, gfx::Buffer *buffer, ResourceFlags flags) {
+    CC_EXPECTS(buffer);
+    auto resID = resourceGraph.find(name);
+    if (resID != ResourceGraph::null_vertex()) {
+        CC_EXPECTS(resourceGraph.holds<PersistentBuffer_>(resID) &&
+                   resourceGraph.getTraits(resID).residency == ResourceResidency::EXTERNAL);
+        updateExternalBuffer(name, buffer);
+        resourceGraph.getDesc(resID).flags = flags;
+        return resID;
+    }
+
+    ResourceDesc desc{};
+    desc.dimension = ResourceDimension::BUFFER;
+    desc.width = buffer->getSize();
+    desc.height = 1;
+    desc.depthOrArraySize = 1;
+    desc.mipLevels = 1;
+    desc.format = gfx::Format::UNKNOWN;
+    desc.sampleCount = gfx::SampleCount::X1;
+    desc.flags = flags;
+
+    return resourceGraph.add_vertex(
+        PersistentBuffer_{},
+        std::piecewise_construct,
+        std::forward_as_tuple(buffer),
+        std::forward_as_tuple(name.data(), name.size()),
+        std::forward_as_tuple(desc),
+        std::forward_as_tuple(ResourceResidency::EXTERNAL),
+        std::tuple<>{},
+        std::tuple<>{});
+}
+
+void NativePipeline::updateExternalBuffer(const ccstd::string &name, gfx::Buffer *buffer) {
+    CC_EXPECTS(buffer);
+    auto resID = resourceGraph.find(name);
+    if (resID == ResourceGraph::null_vertex()) {
+        return;
+    }
+    auto &desc = resourceGraph.getDesc(resID);
+    resourceGraph.visit_vertex(
+        resID,
+        [&](PersistentBuffer &res) {
+            res.buffer = buffer;
+            desc.width = buffer->getSize();
+        },
+        [](const auto & /*res*/) {});
+}
+
 namespace {
 
 void updateDepthStencilImpl(

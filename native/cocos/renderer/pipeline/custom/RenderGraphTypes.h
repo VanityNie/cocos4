@@ -56,6 +56,7 @@
 #include "cocos/renderer/gfx-base/GFXDef.h"
 #include "cocos/renderer/gfx-base/GFXDevice.h"
 #include "cocos/renderer/gfx-base/GFXFramebuffer.h"
+#include "cocos/renderer/gfx-base/GFXInputAssembler.h"
 #include "cocos/renderer/gfx-base/GFXRenderPass.h"
 #include "cocos/renderer/gfx-base/GFXSwapchain.h"
 #include "cocos/renderer/gfx-base/GFXTexture.h"
@@ -225,7 +226,7 @@ struct ResourceStates {
 };
 
 struct ManagedBuffer {
-    ManagedBuffer(IntrusivePtr<gfx::Buffer> bufferIn = IntrusivePtr<gfx::Buffer>{}) // NOLINT(google-explicit-constructor)
+    ManagedBuffer(IntrusivePtr<gfx::Buffer> bufferIn = IntrusivePtr<gfx::Buffer>{}) noexcept // NOLINT(google-explicit-constructor)
     : buffer(std::move(bufferIn)) {}
 
     IntrusivePtr<gfx::Buffer> buffer;
@@ -233,7 +234,7 @@ struct ManagedBuffer {
 };
 
 struct PersistentBuffer {
-    PersistentBuffer(IntrusivePtr<gfx::Buffer> bufferIn = IntrusivePtr<gfx::Buffer>{}) // NOLINT(google-explicit-constructor)
+    PersistentBuffer(IntrusivePtr<gfx::Buffer> bufferIn = IntrusivePtr<gfx::Buffer>{}) noexcept // NOLINT(google-explicit-constructor)
     : buffer(std::move(bufferIn)) {}
 
     IntrusivePtr<gfx::Buffer> buffer;
@@ -241,7 +242,7 @@ struct PersistentBuffer {
 };
 
 struct ManagedTexture {
-    ManagedTexture(IntrusivePtr<gfx::Texture> textureIn = IntrusivePtr<gfx::Texture>{}) // NOLINT(google-explicit-constructor)
+    ManagedTexture(IntrusivePtr<gfx::Texture> textureIn = IntrusivePtr<gfx::Texture>{}) noexcept // NOLINT(google-explicit-constructor)
     : texture(std::move(textureIn)) {}
 
     bool checkResource(const ResourceDesc& desc) const;
@@ -251,7 +252,7 @@ struct ManagedTexture {
 };
 
 struct PersistentTexture {
-    PersistentTexture(IntrusivePtr<gfx::Texture> textureIn = IntrusivePtr<gfx::Texture>{}) // NOLINT(google-explicit-constructor)
+    PersistentTexture(IntrusivePtr<gfx::Texture> textureIn = IntrusivePtr<gfx::Texture>{}) noexcept // NOLINT(google-explicit-constructor)
     : texture(std::move(textureIn)) {}
 
     bool checkResource(const ResourceDesc& desc) const;
@@ -971,6 +972,7 @@ struct Queue_ {};
 struct Scene_ {};
 struct Dispatch_ {};
 struct Blit_ {};
+struct IndirectDraw_ {};
 struct Clear_ {};
 struct Viewport_ {};
 
@@ -996,11 +998,11 @@ struct ClearView {
 };
 
 struct RenderQueue {
-    RenderQueue(QueueHint hintIn = QueueHint::RENDER_OPAQUE, uint32_t phaseIDIn = 0xFFFFFFFF, uint32_t passLayoutIDIn = 0xFFFFFFFF) // NOLINT(google-explicit-constructor)
+    RenderQueue(QueueHint hintIn = QueueHint::RENDER_OPAQUE, uint32_t phaseIDIn = 0xFFFFFFFF, uint32_t passLayoutIDIn = 0xFFFFFFFF) noexcept // NOLINT(google-explicit-constructor)
     : hint(hintIn),
       phaseID(phaseIDIn),
       passLayoutID(passLayoutIDIn) {}
-    RenderQueue(uint32_t phaseIDIn, uint32_t passLayoutIDIn)
+    RenderQueue(uint32_t phaseIDIn, uint32_t passLayoutIDIn) noexcept
     : phaseID(phaseIDIn),
       passLayoutID(passLayoutIDIn) {}
 
@@ -1046,7 +1048,7 @@ constexpr bool any(CullingFlags e) noexcept {
 }
 
 struct SceneData {
-    SceneData(const scene::RenderScene* sceneIn = nullptr, const scene::Camera* cameraIn = nullptr, SceneFlags flagsIn = SceneFlags::NONE, LightInfo lightIn = {}, CullingFlags cullingFlagsIn = CullingFlags::CAMERA_FRUSTUM, IntrusivePtr<scene::Light> shadingLightIn = IntrusivePtr<scene::Light>{}) // NOLINT(google-explicit-constructor)
+    SceneData(const scene::RenderScene* sceneIn = nullptr, const scene::Camera* cameraIn = nullptr, SceneFlags flagsIn = SceneFlags::NONE, LightInfo lightIn = {}, CullingFlags cullingFlagsIn = CullingFlags::CAMERA_FRUSTUM, IntrusivePtr<scene::Light> shadingLightIn = IntrusivePtr<scene::Light>{}) noexcept // NOLINT(google-explicit-constructor)
     : scene(sceneIn),
       camera(cameraIn),
       light(std::move(lightIn)),
@@ -1063,7 +1065,7 @@ struct SceneData {
 };
 
 struct Dispatch {
-    Dispatch(IntrusivePtr<Material> materialIn = IntrusivePtr<Material>{}, uint32_t passIDIn = 0, uint32_t threadGroupCountXIn = 0, uint32_t threadGroupCountYIn = 0, uint32_t threadGroupCountZIn = 0) // NOLINT(google-explicit-constructor)
+    Dispatch(IntrusivePtr<Material> materialIn = IntrusivePtr<Material>{}, uint32_t passIDIn = 0, uint32_t threadGroupCountXIn = 0, uint32_t threadGroupCountYIn = 0, uint32_t threadGroupCountZIn = 0) noexcept // NOLINT(google-explicit-constructor)
     : material(std::move(materialIn)),
       passID(passIDIn),
       threadGroupCountX(threadGroupCountXIn),
@@ -1109,6 +1111,31 @@ struct Blit {
     ccstd::pmr::vector<IntrusivePtr<scene::Model>> models;
 };
 
+struct IndirectDraw {
+    using allocator_type = boost::container::pmr::polymorphic_allocator<char>;
+    allocator_type get_allocator() const noexcept { // NOLINT
+        return {indirectBufferName.get_allocator().resource()};
+    }
+
+    IndirectDraw(const allocator_type& alloc); // NOLINT
+    IndirectDraw(const std::allocator_arg_t& /*tag*/, const allocator_type& alloc, IntrusivePtr<Material> materialIn = IntrusivePtr<Material>{}, uint32_t passIDIn = 0, IntrusivePtr<gfx::InputAssembler> inputAssemblerIn = IntrusivePtr<gfx::InputAssembler>{}, ccstd::pmr::string indirectBufferNameIn = ccstd::pmr::string{}, uint32_t indirectOffsetIn = 0, uint32_t drawCountIn = 1, uint32_t strideIn = 0);
+    IndirectDraw(IndirectDraw&& rhs, const allocator_type& alloc);
+    IndirectDraw(IndirectDraw const& rhs, const allocator_type& alloc);
+
+    IndirectDraw(IndirectDraw&& rhs) noexcept = default;
+    IndirectDraw(IndirectDraw const& rhs) = delete;
+    IndirectDraw& operator=(IndirectDraw&& rhs) noexcept = default;
+    IndirectDraw& operator=(IndirectDraw const& rhs) = default;
+
+    IntrusivePtr<Material> material;
+    uint32_t passID{0};
+    IntrusivePtr<gfx::InputAssembler> inputAssembler;
+    ccstd::pmr::string indirectBufferName;
+    uint32_t indirectOffset{0};
+    uint32_t drawCount{1};
+    uint32_t stride{0};
+};
+
 struct RenderData {
     using allocator_type = boost::container::pmr::polymorphic_allocator<char>;
     allocator_type get_allocator() const noexcept { // NOLINT
@@ -1137,7 +1164,7 @@ struct RenderGraph {
     using allocator_type = boost::container::pmr::polymorphic_allocator<char>;
     allocator_type get_allocator() const noexcept { return {this->handles.get_allocator().resource()}; } // NOLINT(readability-identifier-naming)
 
-    explicit RenderGraph(const allocator_type& alloc) : handles(alloc), outEdges(alloc), inEdges(alloc), links(alloc), names(alloc), layoutNodes(alloc), data(alloc), valid(alloc), rasterPasses(alloc), rasterSubpasses(alloc), computeSubpasses(alloc), computePasses(alloc), resolvePasses(alloc), copyPasses(alloc), movePasses(alloc), raytracePasses(alloc), renderQueues(alloc), scenes(alloc), blits(alloc), dispatches(alloc), clearViews(alloc), viewports(alloc), index(alloc), sortedVertices(alloc), globalRenderData(alloc) {}
+    explicit RenderGraph(const allocator_type& alloc) : handles(alloc), outEdges(alloc), inEdges(alloc), links(alloc), names(alloc), layoutNodes(alloc), data(alloc), valid(alloc), rasterPasses(alloc), rasterSubpasses(alloc), computeSubpasses(alloc), computePasses(alloc), resolvePasses(alloc), copyPasses(alloc), movePasses(alloc), raytracePasses(alloc), renderQueues(alloc), scenes(alloc), blits(alloc), indirectDraws(alloc), dispatches(alloc), clearViews(alloc), viewports(alloc), index(alloc), sortedVertices(alloc), globalRenderData(alloc) {}
     RenderGraph(const RenderGraph& rhs, const allocator_type& alloc) = delete;
     RenderGraph(RenderGraph&& rhs, const allocator_type& alloc);
     RenderGraph(RenderGraph&&) noexcept = default;
@@ -1174,6 +1201,7 @@ struct RenderGraph {
         Queue,          // NOLINT(readability-identifier-naming)
         Scene,          // NOLINT(readability-identifier-naming)
         Blit,           // NOLINT(readability-identifier-naming)
+        IndirectDraw,   // NOLINT(readability-identifier-naming)
         Dispatch,       // NOLINT(readability-identifier-naming)
         Clear,          // NOLINT(readability-identifier-naming)
         Viewport        // NOLINT(readability-identifier-naming)
@@ -1231,6 +1259,7 @@ struct RenderGraph {
     vertex_descriptor add_vertex(const Queue_& tag, std::string_view value = {}, vertex_descriptor parent = null_vertex());          // NOLINT(readability-identifier-naming)
     vertex_descriptor add_vertex(const Scene_& tag, std::string_view value = {}, vertex_descriptor parent = null_vertex());          // NOLINT(readability-identifier-naming)
     vertex_descriptor add_vertex(const Blit_& tag, std::string_view value = {}, vertex_descriptor parent = null_vertex());           // NOLINT(readability-identifier-naming)
+    vertex_descriptor add_vertex(const IndirectDraw_& tag, std::string_view value = {}, vertex_descriptor parent = null_vertex());   // NOLINT(readability-identifier-naming)
     vertex_descriptor add_vertex(const Dispatch_& tag, std::string_view value = {}, vertex_descriptor parent = null_vertex());       // NOLINT(readability-identifier-naming)
     vertex_descriptor add_vertex(const Clear_& tag, std::string_view value = {}, vertex_descriptor parent = null_vertex());          // NOLINT(readability-identifier-naming)
     vertex_descriptor add_vertex(const Viewport_& tag, std::string_view value = {}, vertex_descriptor parent = null_vertex());       // NOLINT(readability-identifier-naming)
@@ -1247,6 +1276,7 @@ struct RenderGraph {
                                    std::is_same_v<Tag, Queue_> ||
                                    std::is_same_v<Tag, Scene_> ||
                                    std::is_same_v<Tag, Blit_> ||
+                                   std::is_same_v<Tag, IndirectDraw_> ||
                                    std::is_same_v<Tag, Dispatch_> ||
                                    std::is_same_v<Tag, Clear_> ||
                                    std::is_same_v<Tag, Viewport_>,
@@ -1313,6 +1343,8 @@ struct RenderGraph {
             return this->handles[v].kind == Kind::Scene;
         } else if constexpr (std::is_same_v<Tag, Blit_>) {
             return this->handles[v].kind == Kind::Blit;
+        } else if constexpr (std::is_same_v<Tag, IndirectDraw_>) {
+            return this->handles[v].kind == Kind::IndirectDraw;
         } else if constexpr (std::is_same_v<Tag, Dispatch_>) {
             return this->handles[v].kind == Kind::Dispatch;
         } else if constexpr (std::is_same_v<Tag, Clear_>) {
@@ -1410,6 +1442,14 @@ struct RenderGraph {
         if (!holds<Blit_>(v)) throw std::bad_variant_access{};
         return this->blits[this->handles[v].index];
     }
+    IndirectDraw& value(const IndirectDraw_& /*tag*/, vertex_descriptor v) {
+        if (!holds<IndirectDraw_>(v)) throw std::bad_variant_access{};
+        return this->indirectDraws[this->handles[v].index];
+    }
+    IndirectDraw const& value(const IndirectDraw_& /*tag*/, vertex_descriptor v) const {
+        if (!holds<IndirectDraw_>(v)) throw std::bad_variant_access{};
+        return this->indirectDraws[this->handles[v].index];
+    }
     Dispatch& value(const Dispatch_& /*tag*/, vertex_descriptor v) {
         if (!holds<Dispatch_>(v)) throw std::bad_variant_access{};
         return this->dispatches[this->handles[v].index];
@@ -1454,6 +1494,7 @@ struct RenderGraph {
                 case Kind::Queue: return std::forward<Visitor>(visitor)(this->renderQueues[handle.index]);
                 case Kind::Scene: return std::forward<Visitor>(visitor)(this->scenes[handle.index]);
                 case Kind::Blit: return std::forward<Visitor>(visitor)(this->blits[handle.index]);
+                case Kind::IndirectDraw: return std::forward<Visitor>(visitor)(this->indirectDraws[handle.index]);
                 case Kind::Dispatch: return std::forward<Visitor>(visitor)(this->dispatches[handle.index]);
                 case Kind::Clear: return std::forward<Visitor>(visitor)(this->clearViews[handle.index]);
                 case Kind::Viewport: return std::forward<Visitor>(visitor)(this->viewports[handle.index]);
@@ -1481,6 +1522,7 @@ struct RenderGraph {
                 case Kind::Queue: return std::forward<Visitor>(visitor)(this->renderQueues[handle.index]);
                 case Kind::Scene: return std::forward<Visitor>(visitor)(this->scenes[handle.index]);
                 case Kind::Blit: return std::forward<Visitor>(visitor)(this->blits[handle.index]);
+                case Kind::IndirectDraw: return std::forward<Visitor>(visitor)(this->indirectDraws[handle.index]);
                 case Kind::Dispatch: return std::forward<Visitor>(visitor)(this->dispatches[handle.index]);
                 case Kind::Clear: return std::forward<Visitor>(visitor)(this->clearViews[handle.index]);
                 case Kind::Viewport: return std::forward<Visitor>(visitor)(this->viewports[handle.index]);
@@ -1538,6 +1580,7 @@ struct RenderGraph {
     ccstd::pmr::vector<RenderQueue> renderQueues;
     ccstd::pmr::vector<SceneData> scenes;
     ccstd::pmr::vector<Blit> blits;
+    ccstd::pmr::vector<IndirectDraw> indirectDraws;
     ccstd::pmr::vector<Dispatch> dispatches;
     ccstd::pmr::vector<ccstd::pmr::vector<ClearView>> clearViews;
     ccstd::pmr::vector<gfx::Viewport> viewports;
@@ -1727,6 +1770,7 @@ template <class Tag, class PayloadArgs, class Args0, class Args1, class Args2, c
                                std::is_same_v<Tag, Queue_> ||
                                std::is_same_v<Tag, Scene_> ||
                                std::is_same_v<Tag, Blit_> ||
+                               std::is_same_v<Tag, IndirectDraw_> ||
                                std::is_same_v<Tag, Dispatch_> ||
                                std::is_same_v<Tag, Clear_> ||
                                std::is_same_v<Tag, Viewport_>,
@@ -1840,6 +1884,13 @@ RenderGraph::vertex_descriptor RenderGraph::add_vertex(const Tag& /*tag*/, std::
             std::apply(
                 [&](auto&&... args) {
                     this->blits.emplace_back(std::forward<decltype(args)>(args)...);
+                },
+                std::forward<PayloadArgs>(payloadArgs));
+        } else if constexpr (std::is_same_v<Tag, IndirectDraw_>) {
+            this->handles.push_back({Kind::IndirectDraw, static_cast<RenderGraph::vertex_descriptor>(this->indirectDraws.size())});
+            std::apply(
+                [&](auto&&... args) {
+                    this->indirectDraws.emplace_back(std::forward<decltype(args)>(args)...);
                 },
                 std::forward<PayloadArgs>(payloadArgs));
         } else if constexpr (std::is_same_v<Tag, Dispatch_>) {

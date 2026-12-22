@@ -193,6 +193,10 @@ struct RenderGraphPrintVisitor : graph::DefaultDfsVisitor {
                 std::ignore = blit;
                 OSS << "Blit \"" << name << "\";\n";
             },
+            [&](const IndirectDraw &draw) {
+                OSS << "IndirectDraw \"" << name << "\", \"" << draw.indirectBufferName << "\", ["
+                    << draw.indirectOffset << ", " << draw.drawCount << ", " << draw.stride << "];\n";
+            },
             [&](const Dispatch &dispatch) {
                 OSS << "Dispatch \"" << name << "\", ["
                     << dispatch.threadGroupCountX << ", "
@@ -281,6 +285,8 @@ struct RenderGraphPrintVisitor : graph::DefaultDfsVisitor {
                 OSS << "}\n";
             },
             [&](const Blit &blit) {
+            },
+            [&](const IndirectDraw &draw) {
             },
             [&](const Dispatch &dispatch) {
             },
