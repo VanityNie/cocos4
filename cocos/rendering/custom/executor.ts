@@ -92,6 +92,7 @@ import {
     CopyPass,
     Dispatch,
     FormatView,
+    IndirectDraw,
     ManagedBuffer,
     ManagedResource,
     ManagedTexture,
@@ -1893,6 +1894,7 @@ class PreRenderVisitor extends BaseRenderVisitor implements RenderGraphVisitor {
         const renderScene = renderQueue.setScene(this.sceneID, undefined, value);
         renderScene.preRecord();
     }
+    indirectDraw (_value: IndirectDraw): void {}
     dispatch (value: Dispatch): void {
         if (!context.device.hasFeature(Feature.COMPUTE_SHADER)) return;
         let pso: PipelineState | null = null;
@@ -1972,6 +1974,7 @@ class PostRenderVisitor extends BaseRenderVisitor implements RenderGraphVisitor 
     blit (value: Blit): void {
         // do nothing
     }
+    indirectDraw (_value: IndirectDraw): void {}
     dispatch (value: Dispatch): void {
         // do nothing
     }

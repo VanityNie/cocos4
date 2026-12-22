@@ -214,6 +214,7 @@ public:
     void addCustomCommand(std::string_view customBehavior) override;
     void addDraw2D(const scene::Camera *camera) override;
     void addDraw3D(const scene::Camera *camera, const std::vector<scene::Model *> &models, SceneFlags sceneFlags) override;
+    void addDrawIndirect(Material *material, uint32_t passID, gfx::InputAssembler *inputAssembler, const ccstd::string &indirectBufferName, uint32_t indirectOffset, uint32_t drawCount, uint32_t stride) override;
     void addFullscreenQuad(Material *material, uint32_t passID, SceneFlags sceneFlags) override;
     void addProfiler(const scene::Camera *camera) override;
     SceneBuilder *addScene(const scene::Camera *camera, SceneFlags sceneFlags, scene::Light *light, scene::RenderScene *scene) override;
@@ -754,7 +755,7 @@ struct LayoutGraphNodeResource {
 
 struct QuadResource {
     QuadResource() = default;
-    QuadResource(IntrusivePtr<gfx::Buffer> quadVBIn, IntrusivePtr<gfx::Buffer> quadIBIn, IntrusivePtr<gfx::InputAssembler> quadIAIn)
+    QuadResource(IntrusivePtr<gfx::Buffer> quadVBIn, IntrusivePtr<gfx::Buffer> quadIBIn, IntrusivePtr<gfx::InputAssembler> quadIAIn) noexcept
     : quadVB(std::move(quadVBIn)),
       quadIB(std::move(quadIBIn)),
       quadIA(std::move(quadIAIn)) {}
@@ -1000,7 +1001,7 @@ inline bool operator<(const DescriptorSetKey &lhs, const DescriptorSetKey &rhs) 
 
 struct DescriptorSetContext {
     DescriptorSetContext() = default;
-    DescriptorSetContext(IntrusivePtr<gfx::DescriptorSet> descriptorSetIn) // NOLINT(google-explicit-constructor)
+    DescriptorSetContext(IntrusivePtr<gfx::DescriptorSet> descriptorSetIn) noexcept // NOLINT(google-explicit-constructor)
     : descriptorSet(std::move(descriptorSetIn)) {}
 
     DescriptorSetContext(DescriptorSetContext &&rhs) = default;
@@ -1195,6 +1196,7 @@ public:
     uint32_t addCustomBuffer(const ccstd::string &name, const gfx::BufferInfo &info, const std::string &type) override;
     uint32_t addCustomTexture(const ccstd::string &name, const gfx::TextureInfo &info, const std::string &type) override;
     uint32_t addDepthStencil(const ccstd::string &name, gfx::Format format, uint32_t width, uint32_t height, ResourceResidency residency) override;
+    uint32_t addExternalBuffer(const ccstd::string &name, gfx::Buffer *buffer, ResourceFlags flags) override;
     uint32_t addExternalTexture(const ccstd::string &name, gfx::Texture *texture, ResourceFlags flags) override;
     void addMovePass(const ccstd::vector<MovePair> &movePairs) override;
     MultisampleRenderPassBuilder *addMultisampleRenderPass(uint32_t width, uint32_t height, uint32_t count, uint32_t quality, const ccstd::string &passName) override;
@@ -1266,6 +1268,7 @@ public:
     void update(const scene::Camera *camera) override;
     void updateBuffer(const ccstd::string &name, uint32_t size) override;
     void updateDepthStencil(const ccstd::string &name, uint32_t width, uint32_t height, gfx::Format format) override;
+    void updateExternalBuffer(const ccstd::string &name, gfx::Buffer *buffer) override;
     void updateExternalTexture(const ccstd::string &name, gfx::Texture *texture) override;
     void updateRenderTarget(const ccstd::string &name, uint32_t width, uint32_t height, gfx::Format format) override;
     void updateRenderWindow(const ccstd::string &name, scene::RenderWindow *renderWindow, const ccstd::string &depthStencilName) override;
@@ -1312,9 +1315,9 @@ public:
 class NativeProgramProxy final : public ProgramProxy {
 public:
     NativeProgramProxy() = default;
-    NativeProgramProxy(IntrusivePtr<gfx::Shader> shaderIn) // NOLINT(google-explicit-constructor)
+    NativeProgramProxy(IntrusivePtr<gfx::Shader> shaderIn) noexcept // NOLINT(google-explicit-constructor)
     : shader(std::move(shaderIn)) {}
-    NativeProgramProxy(IntrusivePtr<gfx::Shader> shaderIn, IntrusivePtr<gfx::PipelineState> pipelineStateIn)
+    NativeProgramProxy(IntrusivePtr<gfx::Shader> shaderIn, IntrusivePtr<gfx::PipelineState> pipelineStateIn) noexcept
     : shader(std::move(shaderIn)),
       pipelineState(std::move(pipelineStateIn)) {}
 
@@ -1327,7 +1330,7 @@ public:
 class NativeRenderingModule final : public RenderingModule {
 public:
     NativeRenderingModule() = default;
-    NativeRenderingModule(std::shared_ptr<NativeProgramLibrary> programLibraryIn) // NOLINT(google-explicit-constructor)
+    NativeRenderingModule(std::shared_ptr<NativeProgramLibrary> programLibraryIn) noexcept // NOLINT(google-explicit-constructor)
     : programLibrary(std::move(programLibraryIn)) {}
 
     uint32_t getPassID(const ccstd::string &name) const override;

@@ -61,6 +61,7 @@ class Buffer;
 class DescriptorSet;
 class DescriptorSetLayout;
 class Device;
+class InputAssembler;
 class Sampler;
 class Swapchain;
 class Texture;
@@ -618,6 +619,18 @@ public:
      */
     virtual void addDraw3D(const scene::Camera *camera, const std::vector<scene::Model *> &models, SceneFlags sceneFlags) = 0;
     /**
+     * @en Record indirect draw commands backed by a ResourceGraph buffer.
+     * @zh 录制基于ResourceGraph缓冲区的间接绘制命令
+     * @param material @en The material used for shading @zh 着色所需材质
+     * @param passID @en Material pass ID @zh 材质通道ID
+     * @param inputAssembler @en Static geometry VB/IB input assembler @zh 仅提供静态几何体VB/IB的输入装配器
+     * @param indirectBufferName @en Name of the indirect buffer in ResourceGraph @zh ResourceGraph中的间接绘制缓冲名
+     * @param indirectOffset @en Byte offset into the indirect buffer (4-byte aligned) @zh 间接缓冲字节偏移（4字节对齐）
+     * @param drawCount @en Number of indirect draw commands @zh 间接绘制命令条数
+     * @param stride @en Byte stride between indirect commands when drawCount > 1 @zh 多条间接命令间的字节步长
+     */
+    virtual void addDrawIndirect(Material *material, uint32_t passID, gfx::InputAssembler *inputAssembler, const ccstd::string &indirectBufferName, uint32_t indirectOffset, uint32_t drawCount, uint32_t stride) = 0;
+    /**
      * @beta Feature is under development
      */
     virtual void addDraw2D(const scene::Camera *camera) = 0;
@@ -659,6 +672,15 @@ public:
     }
     void addDraw3D(const scene::Camera *camera, const std::vector<scene::Model *> &models) {
         addDraw3D(camera, models, SceneFlags::NON_BUILTIN);
+    }
+    void addDrawIndirect(Material *material, uint32_t passID, gfx::InputAssembler *inputAssembler, const ccstd::string &indirectBufferName) {
+        addDrawIndirect(material, passID, inputAssembler, indirectBufferName, 0, 1, 0);
+    }
+    void addDrawIndirect(Material *material, uint32_t passID, gfx::InputAssembler *inputAssembler, const ccstd::string &indirectBufferName, uint32_t indirectOffset) {
+        addDrawIndirect(material, passID, inputAssembler, indirectBufferName, indirectOffset, 1, 0);
+    }
+    void addDrawIndirect(Material *material, uint32_t passID, gfx::InputAssembler *inputAssembler, const ccstd::string &indirectBufferName, uint32_t indirectOffset, uint32_t drawCount) {
+        addDrawIndirect(material, passID, inputAssembler, indirectBufferName, indirectOffset, drawCount, 0);
     }
     void clearRenderTarget(const ccstd::string &name) {
         clearRenderTarget(name, {});
@@ -946,6 +968,22 @@ public:
      * @param size @en Size of the resource in bytes @zh 资源的大小
      */
     virtual void updateBuffer(const ccstd::string &name, uint32_t size) = 0;
+    /**
+     * @en Add or update external buffer.
+     * @zh 添加或更新外部缓冲
+     * @param name @en Resource name @zh 资源名字
+     * @param buffer @en External unmanaged buffer @zh 外部不受管理的缓冲
+     * @param flags @en Flags of the resource @zh 资源的标志位
+     * @returns Resource ID
+     */
+    virtual uint32_t addExternalBuffer(const ccstd::string &name, gfx::Buffer *buffer, ResourceFlags flags) = 0;
+    /**
+     * @en Update external buffer information.
+     * @zh 更新外部缓冲信息
+     * @param name @en Resource name @zh 资源名字
+     * @param buffer @en External unmanaged buffer @zh 外部不受管理的缓冲
+     */
+    virtual void updateExternalBuffer(const ccstd::string &name, gfx::Buffer *buffer) = 0;
     /**
      * @en Add or update external texture.
      * Must be readonly.

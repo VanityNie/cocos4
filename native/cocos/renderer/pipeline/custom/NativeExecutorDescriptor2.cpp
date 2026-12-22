@@ -1208,6 +1208,10 @@ struct DescriptorSetVisitor : graph::DefaultDfsVisitor {
                 ctx.collectSceneDescriptors(v);
             },
             // Others
+            [&](const IndirectDraw& draw) {
+                std::ignore = draw;
+                // noop
+            },
             [&](const ResolvePass& pass) {
                 std::ignore = pass;
                 // noop
@@ -1298,6 +1302,10 @@ struct DescriptorSetVisitor : graph::DefaultDfsVisitor {
                 ctx.resetScene();
             },
             // Others
+            [&](const IndirectDraw& draw) {
+                std::ignore = draw;
+                // noop
+            },
             [&](const ResolvePass& pass) {
                 std::ignore = pass;
                 // noop

@@ -478,6 +478,38 @@ Blit::Blit(Blit const& rhs, const allocator_type& alloc)
   blitType(rhs.blitType),
   models(rhs.models, alloc) {}
 
+IndirectDraw::IndirectDraw(const allocator_type& alloc)
+: material(), // NOLINT(readability-redundant-member-init)
+  inputAssembler(), // NOLINT(readability-redundant-member-init)
+  indirectBufferName(alloc) {}
+
+IndirectDraw::IndirectDraw(const std::allocator_arg_t& /*tag*/, const allocator_type& alloc, IntrusivePtr<Material> materialIn, uint32_t passIDIn, IntrusivePtr<gfx::InputAssembler> inputAssemblerIn, ccstd::pmr::string indirectBufferNameIn, uint32_t indirectOffsetIn, uint32_t drawCountIn, uint32_t strideIn) // NOLINT
+: material(std::move(materialIn)),
+  passID(passIDIn),
+  inputAssembler(std::move(inputAssemblerIn)),
+  indirectBufferName(std::move(indirectBufferNameIn), alloc),
+  indirectOffset(indirectOffsetIn),
+  drawCount(drawCountIn),
+  stride(strideIn) {}
+
+IndirectDraw::IndirectDraw(IndirectDraw&& rhs, const allocator_type& alloc)
+: material(std::move(rhs.material)),
+  passID(rhs.passID),
+  inputAssembler(std::move(rhs.inputAssembler)),
+  indirectBufferName(std::move(rhs.indirectBufferName), alloc),
+  indirectOffset(rhs.indirectOffset),
+  drawCount(rhs.drawCount),
+  stride(rhs.stride) {}
+
+IndirectDraw::IndirectDraw(IndirectDraw const& rhs, const allocator_type& alloc)
+: material(rhs.material),
+  passID(rhs.passID),
+  inputAssembler(rhs.inputAssembler),
+  indirectBufferName(rhs.indirectBufferName, alloc),
+  indirectOffset(rhs.indirectOffset),
+  drawCount(rhs.drawCount),
+  stride(rhs.stride) {}
+
 RenderData::RenderData(const allocator_type& alloc)
 : constants(alloc),
   buffers(alloc),
@@ -493,7 +525,7 @@ RenderData::RenderData(RenderData&& rhs, const allocator_type& alloc)
   custom(std::move(rhs.custom), alloc) {}
 
 RenderGraph::RenderGraph(RenderGraph&& rhs, const allocator_type& alloc)
-: handles(std::move(rhs.handles), alloc), outEdges(std::move(rhs.outEdges), alloc), inEdges(std::move(rhs.inEdges), alloc), links(std::move(rhs.links), alloc), names(std::move(rhs.names), alloc), layoutNodes(std::move(rhs.layoutNodes), alloc), data(std::move(rhs.data), alloc), valid(std::move(rhs.valid), alloc), rasterPasses(std::move(rhs.rasterPasses), alloc), rasterSubpasses(std::move(rhs.rasterSubpasses), alloc), computeSubpasses(std::move(rhs.computeSubpasses), alloc), computePasses(std::move(rhs.computePasses), alloc), resolvePasses(std::move(rhs.resolvePasses), alloc), copyPasses(std::move(rhs.copyPasses), alloc), movePasses(std::move(rhs.movePasses), alloc), raytracePasses(std::move(rhs.raytracePasses), alloc), renderQueues(std::move(rhs.renderQueues), alloc), scenes(std::move(rhs.scenes), alloc), blits(std::move(rhs.blits), alloc), dispatches(std::move(rhs.dispatches), alloc), clearViews(std::move(rhs.clearViews), alloc), viewports(std::move(rhs.viewports), alloc), index(std::move(rhs.index), alloc), sortedVertices(std::move(rhs.sortedVertices), alloc), globalRenderData(std::move(rhs.globalRenderData), alloc) {}
+: handles(std::move(rhs.handles), alloc), outEdges(std::move(rhs.outEdges), alloc), inEdges(std::move(rhs.inEdges), alloc), links(std::move(rhs.links), alloc), names(std::move(rhs.names), alloc), layoutNodes(std::move(rhs.layoutNodes), alloc), data(std::move(rhs.data), alloc), valid(std::move(rhs.valid), alloc), rasterPasses(std::move(rhs.rasterPasses), alloc), rasterSubpasses(std::move(rhs.rasterSubpasses), alloc), computeSubpasses(std::move(rhs.computeSubpasses), alloc), computePasses(std::move(rhs.computePasses), alloc), resolvePasses(std::move(rhs.resolvePasses), alloc), copyPasses(std::move(rhs.copyPasses), alloc), movePasses(std::move(rhs.movePasses), alloc), raytracePasses(std::move(rhs.raytracePasses), alloc), renderQueues(std::move(rhs.renderQueues), alloc), scenes(std::move(rhs.scenes), alloc), blits(std::move(rhs.blits), alloc), indirectDraws(std::move(rhs.indirectDraws), alloc), dispatches(std::move(rhs.dispatches), alloc), clearViews(std::move(rhs.clearViews), alloc), viewports(std::move(rhs.viewports), alloc), index(std::move(rhs.index), alloc), sortedVertices(std::move(rhs.sortedVertices), alloc), globalRenderData(std::move(rhs.globalRenderData), alloc) {}
 
 RenderGraph::vertex_descriptor RenderGraph::add_vertex(const RasterPass_& tag, std::string_view value, vertex_descriptor parent) {
     return add_vertex(tag, std::piecewise_construct, std::tuple<>{}, std::forward_as_tuple(value), std::tuple<>{}, std::tuple<>{}, std::tuple<>{}, parent);
@@ -536,6 +568,10 @@ RenderGraph::vertex_descriptor RenderGraph::add_vertex(const Scene_& tag, std::s
 }
 
 RenderGraph::vertex_descriptor RenderGraph::add_vertex(const Blit_& tag, std::string_view value, vertex_descriptor parent) {
+    return add_vertex(tag, std::piecewise_construct, std::tuple<>{}, std::forward_as_tuple(value), std::tuple<>{}, std::tuple<>{}, std::tuple<>{}, parent);
+}
+
+RenderGraph::vertex_descriptor RenderGraph::add_vertex(const IndirectDraw_& tag, std::string_view value, vertex_descriptor parent) {
     return add_vertex(tag, std::piecewise_construct, std::tuple<>{}, std::forward_as_tuple(value), std::tuple<>{}, std::tuple<>{}, std::tuple<>{}, parent);
 }
 

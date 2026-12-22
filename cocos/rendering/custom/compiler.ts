@@ -27,7 +27,7 @@ import { DefaultVisitor, depthFirstSearch, ReferenceGraphView } from './graph';
 import { LayoutGraphData } from './layout-graph';
 import { BasicPipeline } from './pipeline';
 import {
-    Blit, ClearView, ComputePass, ComputeSubpass, CopyPass, Dispatch, FormatView, ManagedBuffer, ManagedResource, ManagedTexture, MovePass,
+    Blit, ClearView, ComputePass, ComputeSubpass, CopyPass, Dispatch, FormatView, IndirectDraw, ManagedBuffer, ManagedResource, ManagedTexture, MovePass,
     RasterPass, RasterSubpass, RaytracePass, RenderGraph, RenderGraphVisitor, RasterView, ComputeView,
     RenderQueue, RenderSwapchain, ResolvePass, ResourceGraph, ResourceGraphVisitor, SceneData, SubresourceView, PersistentBuffer, PersistentTexture,
     RenderGraphValue,
@@ -247,6 +247,7 @@ class PassVisitor implements RenderGraphVisitor {
     blit (value: Blit): void {
         this._fetchValidPass();
     }
+    indirectDraw (_value: IndirectDraw): void {}
     dispatch (value: Dispatch): void {
         const rg = this.context.renderGraph;
         rg.setValid(this.queueID, true);

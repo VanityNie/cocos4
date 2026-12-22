@@ -80,6 +80,7 @@ struct Queue_;
 struct Scene_;
 struct Dispatch_;
 struct Blit_;
+struct IndirectDraw_;
 struct Clear_;
 struct Viewport_;
 struct ClearView;
@@ -93,6 +94,7 @@ struct Dispatch;
 enum class BlitType : uint8_t;
 
 struct Blit;
+struct IndirectDraw;
 struct RenderData;
 struct Data_;
 struct Valid_;
