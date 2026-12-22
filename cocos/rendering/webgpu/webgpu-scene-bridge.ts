@@ -24,6 +24,7 @@
 
 import {
     Address,
+    BufferUsageBit,
     ComparisonFunc,
     Filter,
     Format,
@@ -162,7 +163,8 @@ export interface WebGPUExtractedRenderState {
     readonly blendColor: readonly [number, number, number, number] | null;
 }
 
-type CompiledSlotMeta = { readonly binding: number } & (
+/** `writable` 表示 Shader 可写的 Storage 槽位；可写槽缺来源时禁止回退到共享默认资源。 */
+export type CompiledSlotMeta = { readonly binding: number; readonly writable: boolean } & (
     { readonly kind: 'buffer'; readonly isUniformBuffer: boolean }
     | { readonly kind: 'sampler'; readonly samplerGfxBinding: number; readonly samplerOptions: WebGPUSamplerBindingOptions }
     | {
@@ -412,6 +414,7 @@ export class WebGPUSceneBridge
     private readonly _defaultTextures = new Map<string, GPUTexture>();
     private readonly _defaultViews = new Map<string, GPUTextureView>();
     private _defaultStorageBuffer: GPUBuffer | null = null;
+    private readonly _storageWriteSinks = new Map<string, GPUBuffer>();
     private _defaultVertexBuffer: GPUBuffer | null = null;
     private _defaultVertexBufferSlice: WebGPUBufferSlice | null = null;
 
@@ -535,6 +538,12 @@ export class WebGPUSceneBridge
         if (!this._resourceTable) return;
         const nativeTex = gfxTexture ? (this.unwrapTexture(gfxTexture) ?? undefined) : undefined;
         this._resourceTable.unbindExternalTexture(name, nativeTex);
+    }
+
+    public unbindExternalBuffer (name: string, gfxBuffer?: Buffer | GPUBuffer): void {
+        if (!this._resourceTable) return;
+        const nativeBuf = gfxBuffer ? this.unwrapBufferSlice(gfxBuffer)?.buffer : undefined;
+        this._resourceTable.unbindExternalBuffer(name, nativeBuf);
     }
 
     private _extractGfxTextureViewOptions (gfxTexture: Texture | GPUTexture): WebGPUTextureViewOptions | undefined {
@@ -813,6 +822,8 @@ export class WebGPUSceneBridge
                 } else {
                     source = descriptorSet?.getBuffer(binding);
                     const slice = this.unwrapBufferSlice(source);
+                    // set1/set2 按程序精确反射，可写槽一定被 Shader 写入，缺来源即为配置错误。
+                    if (!slice && slot.writable) throw new Error(`Missing WebGPU writable storage buffer at binding ${binding}`);
                     const buffer = slice?.buffer ?? this.getDefaultStorageBuffer();
                     const offset = slice?.offset ?? 0;
                     let size = (slice && slice.size > 0) ? slice.size : Math.max(0, buffer.size - offset);
@@ -828,6 +839,7 @@ export class WebGPUSceneBridge
                 const { dimension, sampleType, multisampled, storageFormat } = slot;
                 const role = slot.kind === 'storageTexture' ? 'storage' : 'sampled';
                 const unwrappedView = source ? this.unwrapTextureView(source, { role, dimension }) : null;
+                if (!unwrappedView && slot.writable) throw new Error(`Missing WebGPU writable storage texture at binding ${binding}`);
                 resource = unwrappedView ?? this.getDefaultTextureView({
                     dimension, sampleType, multisampled, storageFormat,
                 });
@@ -914,11 +926,11 @@ export class WebGPUSceneBridge
                     ++dynamicOffsetCount;
                     dynamicBindings.push(binding);
                 }
-                slots.push({ binding, kind: 'buffer', isUniformBuffer: buffer.type === 'uniform' });
+                slots.push({ binding, kind: 'buffer', isUniformBuffer: buffer.type === 'uniform', writable: buffer.type === 'storage' });
             } else if (sampler) {
                 const samplerOptions = sampler.type === 'comparison' ? SAMPLER_OPT_COMPARISON
                     : sampler.type === 'non-filtering' ? SAMPLER_OPT_NON_FILTERING : SAMPLER_OPT_DEFAULT;
-                slots.push({ binding, kind: 'sampler', samplerGfxBinding: this._samplerGfxBindings.get(entry) ?? binding, samplerOptions });
+                slots.push({ binding, kind: 'sampler', samplerGfxBinding: this._samplerGfxBindings.get(entry) ?? binding, samplerOptions, writable: false });
             } else {
                 slots.push({
                     binding,
@@ -927,6 +939,7 @@ export class WebGPUSceneBridge
                     sampleType: texture?.sampleType,
                     multisampled: texture?.multisampled,
                     storageFormat: storageTexture?.format,
+                    writable: !!storageTexture && storageTexture.access !== 'read-only',
                 });
             }
         }
@@ -1227,7 +1240,7 @@ export class WebGPUSceneBridge
         const format = options.storageFormat ?? this._defaultFormatForSampleType(sampleType, options.multisampled);
         const usage = TEX_USAGE_SAMPLED | (options.storageFormat ? TEX_USAGE_STORAGE
             : multisampled || sampleType === 'depth' ? TEX_USAGE_RENDER_ATTACHMENT : 0);
-        const key = `${dimension}|${format}|${sampleCount}|${usage}`;
+        const key = `${dimension}|${format}|${sampleCount}|${usage}${options.writable ? `|w:${options.writableSlot ?? ''}` : ''}`;
 
         let view = this._defaultViews.get(key);
         if (view) return view;
@@ -1260,7 +1273,24 @@ export class WebGPUSceneBridge
         return this.getOrCreateSampler(options?.comparison === true ? DEFAULT_COMPARISON_SAMPLER_INFO : DEFAULT_SAMPLER_INFO, options);
     }
 
-    public getDefaultStorageBuffer (): GPUBuffer {
+    /**
+     * 可写槽缺来源时使用独立的只写汇（仅 STORAGE 用途），绝不与只读/Uniform 默认资源共用：
+     * PER_PASS/PER_PHASE 集是多个 Shader 布局的并集，当前 Shader 可能并不使用该槽。
+     * 汇只会以 writable storage 用途出现在 usage scope 中，写入内容不被任何绑定读取。
+     */
+    public getDefaultStorageBuffer (writable = false, slotKey = ''): GPUBuffer {
+        if (writable) {
+            let sink = this._storageWriteSinks.get(slotKey);
+            if (!sink) {
+                sink = this.device.createBuffer({
+                    size: DEFAULT_STORAGE_BUFFER_SIZE,
+                    usage: BUF_USAGE_STORAGE,
+                    label: `default:storage-write-sink:${slotKey}`,
+                });
+                this._storageWriteSinks.set(slotKey, sink);
+            }
+            return sink;
+        }
         if (!this._defaultStorageBuffer) {
             this._defaultStorageBuffer = this.device.createBuffer({
                 size: DEFAULT_STORAGE_BUFFER_SIZE,
@@ -1550,6 +1580,8 @@ export class WebGPUSceneBridge
             this._defaultStorageBuffer.destroy();
             this._defaultStorageBuffer = null;
         }
+        for (const sink of this._storageWriteSinks.values()) sink.destroy();
+        this._storageWriteSinks.clear();
         if (this._defaultVertexBuffer) {
             this._defaultVertexBuffer.destroy();
             this._defaultVertexBuffer = null;

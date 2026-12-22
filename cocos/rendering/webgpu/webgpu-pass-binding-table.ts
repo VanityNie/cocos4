@@ -22,13 +22,14 @@
  THE SOFTWARE.
 */
 
-import { SampleType, Type, ViewDimension } from '../../gfx';
-import type { Format, Uniform } from '../../gfx';
+import { MemoryAccessBit, SampleType, Type, ViewDimension } from '../../gfx';
+import type { Buffer, Format, Uniform } from '../../gfx';
 import { UBOSkinning } from '../define';
 import { DescriptorTypeOrder } from '../custom/layout-graph';
 import type { LayoutGraphData } from '../custom/layout-graph';
 import { DEFAULT_UNIFORM_COUNTS } from '../custom/layout-graph-utils';
 import type { ComputeView, RenderData } from '../custom/render-graph';
+import { AccessType } from '../custom/types';
 import type { UpdateFrequency } from '../custom/types';
 import { createWebGPUCapabilities } from './webgpu-capabilities';
 import type { WebGPUCapabilities } from './webgpu-capabilities';
@@ -48,6 +49,9 @@ export interface WebGPUBufferSlice {
     readonly size: number;
 }
 
+export type WebGPUBufferSources = ReadonlyMap<number, string | Buffer>;
+const NO_BUFFERS: WebGPUBufferSources = new Map();
+
 export interface WebGPUSamplerBindingOptions {
     readonly comparison?: boolean;
     readonly nonFiltering?: boolean;
@@ -58,6 +62,9 @@ export interface WebGPUDefaultTextureOptions {
     readonly sampleType?: GPUTextureSampleType;
     readonly multisampled?: boolean;
     readonly storageFormat?: GPUTextureFormat;
+    /** 可写 Storage 槽的占位资源，按槽位分开缓存以避免同 BindGroup 别名冲突。 */
+    readonly writable?: boolean;
+    readonly writableSlot?: string;
 }
 
 export interface IWebGPUBindingHost {
@@ -79,7 +86,8 @@ export interface IWebGPUBindingHost {
     unwrapSampler (sampler: object, options?: WebGPUSamplerBindingOptions): GPUSampler | null;
     getDefaultTextureView (options: WebGPUDefaultTextureOptions): GPUTextureView;
     getDefaultSampler (options?: WebGPUSamplerBindingOptions): GPUSampler;
-    getDefaultStorageBuffer (): GPUBuffer;
+    /** `writable` 为 true 时按 `slotKey` 返回独立写入汇，避免同 BindGroup 多可写空槽别名冲突。 */
+    getDefaultStorageBuffer (writable?: boolean, slotKey?: string): GPUBuffer;
 }
 
 export interface WebGPUPassBindResult {
@@ -126,6 +134,8 @@ interface ResourceBindingDesc {
     readonly binding: number;
     readonly kind: WebGPUBindingKind;
     readonly isDynamic: boolean;
+    /** Shader 可写的 Storage Buffer / Storage Texture。 */
+    readonly writable: boolean;
     readonly samplerBinding: number;
     readonly viewDimension: GPUTextureViewDimension;
     readonly viewOptions: WebGPUTextureViewOptions;
@@ -142,6 +152,7 @@ interface DynamicOffsetEntry {
 
 interface PassLayoutSchema {
     readonly schemaKey: number;
+    readonly frequency: UpdateFrequency;
     readonly bgl: GPUBindGroupLayout;
     readonly bglUID: number;
     readonly uboBlocks: UniformBlockSchema[];
@@ -508,15 +519,69 @@ export class WebGPUPassBindingTable {
         this._ring.beginFrame();
     }
 
+    /** 按实际 Layout 选择每个槽位的最终来源。图资源等到分配完成后再取得视图。 */
+    public static resolveBufferSources (
+        layout: LayoutGraphData,
+        layoutID: number,
+        frequency: UpdateFrequency,
+        owner: string,
+        data: readonly (RenderData | null | undefined)[],
+        views: ReadonlyMap<string, readonly ComputeView[]> | null | undefined,
+        passEnd: number,
+    ): WebGPUBufferSources {
+        if (layoutID === layout.N || (!views?.size && !data.some((item) => item?.buffers.size))) return NO_BUFFERS;
+        const set = layout.getLayout(layoutID).getSet(frequency)?.descriptorSetLayoutData;
+        if (!set) return NO_BUFFERS;
+        const result = new Map<number, string | Buffer>();
+        const end = Math.max(0, Math.min(passEnd, data.length));
+        let named: Map<number, { name: string; access: AccessType }> | undefined;
+        for (const block of set.descriptorBlocks) {
+            const storage = block.type === DescriptorTypeOrder.STORAGE_BUFFER || block.type === DescriptorTypeOrder.DYNAMIC_STORAGE_BUFFER;
+            if (!storage && block.type !== DescriptorTypeOrder.UNIFORM_BUFFER && block.type !== DescriptorTypeOrder.DYNAMIC_UNIFORM_BUFFER) continue;
+            const writable = storage && block.accessType !== MemoryAccessBit.READ_ONLY;
+            if (storage && views?.size && !named) {
+                named = new Map();
+                for (const [name, bindings] of views) {
+                    for (const view of bindings) {
+                        const id = layout.attributeIndex.get(view.name);
+                        if (id !== undefined) named.set(id, { name, access: view.accessType });
+                    }
+                }
+            }
+            for (const { descriptorID } of block.descriptors) {
+                let source: Buffer | undefined;
+                for (let i = data.length - 1; i >= end && !source; --i) source = data[i]?.buffers.get(descriptorID);
+                const view = storage && named?.get(descriptorID);
+                if (!source && view) {
+                    if (writable && view.access === AccessType.READ) {
+                        throw new Error(`WebGPU writable storage buffer "${view.name}" declared read-only in "${owner}" at slot ${descriptorID}`);
+                    }
+                    result.set(descriptorID, view.name);
+                    continue;
+                }
+                for (let i = end - 1; i >= 0 && !source; --i) source = data[i]?.buffers.get(descriptorID);
+                // PER_PASS/PER_PHASE 是多个 Shader 的并集，缺来源的可写槽由绑定表接到专用写入汇。
+                if (!source) continue;
+                if (writable) {
+                    throw new Error(`WebGPU setBuffer cannot bind writable storage buffer ${descriptorID} in "${owner}". `
+                        + 'Register it with addExternalBuffer or addStorageBuffer and declare it with pass.addStorageBuffer.');
+                }
+                result.set(descriptorID, source);
+            }
+        }
+        return result;
+    }
+
     public prepareBindings (
         layoutID: number,
         frequency: UpdateFrequency,
         ownerKey: string,
         dataChain: readonly (RenderData | null | undefined)[],
         computeViews?: ReadonlyMap<string, readonly ComputeView[]> | null,
-        passDataCount = Math.min(dataChain.length, 2),
+        passDataCount?: number,
         storageFormatOverrides?: ReadonlyMap<number, GPUTextureFormat>,
         samplingOverrides?: WebGPUTextureSamplingOverrides,
+        bufferSources?: WebGPUBufferSources,
     ): WebGPUPassBindResult | null {
         const schema = this._getOrCompileSchema(layoutID, frequency, storageFormatOverrides, samplingOverrides);
         if (!schema) return null;
@@ -527,7 +592,10 @@ export class WebGPUPassBindingTable {
         const staticSlot = schema.staticUboCount ? this._getOrCreateStaticSlot(schema.schemaKey, ownerKey, schema) : null;
         const ringChunk = dynUboCount ? this._ring.allocDynamicBlocks(schema.uboBlocks, this._dynBlockOffsets, this._serial) : null;
         this._writeUniforms(schema, staticSlot, ringChunk, dataChain);
-        this._resolveResources(schema, dataChain, computeViews, passDataCount);
+        const passEnd = passDataCount ?? Math.min(dataChain.length, 2);
+        const sources = bufferSources
+            ?? WebGPUPassBindingTable.resolveBufferSources(this._layoutGraph, layoutID, frequency, ownerKey, dataChain, computeViews, passEnd);
+        this._resolveResources(schema, dataChain, computeViews, passEnd, sources);
 
         const dynTotalCount = schema.dynamicEntries.length;
         const dynStart = dynTotalCount ? this._dynamicOffsetCursor : 0;
@@ -615,7 +683,9 @@ export class WebGPUPassBindingTable {
     }
 
     private _getOrCompileSchema (
-        layoutID: number, frequency: UpdateFrequency, overrides?: ReadonlyMap<number, GPUTextureFormat>,
+        layoutID: number,
+        frequency: UpdateFrequency,
+        overrides?: ReadonlyMap<number, GPUTextureFormat>,
         samplingOverrides?: WebGPUTextureSamplingOverrides,
     ): PassLayoutSchema | null {
         if (layoutID === 0xFFFFFFFF) return null;
@@ -671,17 +741,24 @@ export class WebGPUPassBindingTable {
                     const sampledFormat = sampling?.format ?? this._host.resolveSampledTextureFormat?.(block.format, descriptorID)
                         ?? gfxFormatToGPUTextureFormat(block.format);
                     const { sampleType, samplerType } = resolveTextureSampling(
-                        block.sampleType ?? SampleType.FLOAT, sampledFormat, this._capabilities.float32Filterable, sampling?.comparison, multisampled,
+                        block.sampleType ?? SampleType.FLOAT,
+                        sampledFormat,
+                        this._capabilities.float32Filterable,
+                        sampling?.comparison,
+                        multisampled,
                     );
                     const storageFormat = kind === WebGPUBindingKind.STORAGE_TEXTURE
                         ? this._host.resolveStorageImageFormat?.(block.format, binding, descriptorID, overrides)
                             ?? gfxFormatToGPUTextureFormat(block.format) ?? overrides?.get(binding) ?? 'rgba8unorm'
                         : undefined;
+                    const writable = (kind === WebGPUBindingKind.STORAGE_BUFFER || kind === WebGPUBindingKind.STORAGE_TEXTURE)
+                        && block.accessType !== MemoryAccessBit.READ_ONLY;
                     resources.push({
                         descriptorID,
                         binding,
                         kind,
                         isDynamic: block.type === DescriptorTypeOrder.DYNAMIC_STORAGE_BUFFER,
+                        writable,
                         samplerBinding: kind === WebGPUBindingKind.SAMPLER_TEXTURE ? binding + this._samplerBindingOffset : 0,
                         viewDimension,
                         viewOptions: {
@@ -689,7 +766,7 @@ export class WebGPUPassBindingTable {
                             dimension: viewDimension,
                         },
                         samplerOptions: { comparison: samplerType === 'comparison', nonFiltering: samplerType === 'non-filtering' },
-                        defaultTexOptions: { dimension: viewDimension, sampleType, multisampled, storageFormat },
+                        defaultTexOptions: { dimension: viewDimension, sampleType, multisampled, storageFormat, writable },
                         index: 0,
                     });
                 }
@@ -748,6 +825,7 @@ export class WebGPUPassBindingTable {
         dynamicEntries.sort((a, b): number => a.binding - b.binding);
         const schema: PassLayoutSchema = {
             schemaKey: this._nextSchemaId++,
+            frequency,
             bgl,
             bglUID: this._host.uidOf(bgl),
             uboBlocks,
@@ -890,6 +968,7 @@ export class WebGPUPassBindingTable {
         dataChain: readonly (RenderData | null | undefined)[],
         computeViews: ReadonlyMap<string, readonly ComputeView[]> | null | undefined,
         passDataCount: number,
+        bufferSources: WebGPUBufferSources,
     ): void {
         const uboCount = schema.uboBlocks.length;
         this._resolvedUboBufs.length = uboCount;
@@ -906,6 +985,13 @@ export class WebGPUPassBindingTable {
         this._resolvedExtTexs.fill(null);
         this._explicitSamplers.clear();
 
+        for (const [id, source] of bufferSources) {
+            const slice = typeof source === 'string' ? this._host.getBufferByName(source) : this._host.unwrapBufferSlice(source);
+            if (!slice) throw new Error(`Missing WebGPU buffer at slot ${id}`);
+            const block = schema.uboByID.get(id);
+            if (block !== undefined) this._resolvedUboBufs[block] = slice;
+            else this._resolvedBufs[schema.resourceByID.get(id)!.index] = slice;
+        }
         const passEnd = Math.max(0, Math.min(dataChain.length, passDataCount));
         for (let i = 0; i < passEnd; ++i) {
             const data = dataChain[i];
@@ -937,19 +1023,6 @@ export class WebGPUPassBindingTable {
                 if (view) this._resolvedTexViews[resource.index] = view;
             }
         }
-        for (const [id, buffer] of data.buffers) {
-            const uboBlockIndex = schema.uboByID.get(id);
-            if (uboBlockIndex !== undefined) {
-                const slice = this._host.unwrapBufferSlice(buffer);
-                if (slice) this._resolvedUboBufs[uboBlockIndex] = slice;
-                continue;
-            }
-            const resource = schema.resourceByID.get(id);
-            if (resource?.kind === WebGPUBindingKind.STORAGE_BUFFER) {
-                const slice = this._host.unwrapBufferSlice(buffer);
-                if (slice) this._resolvedBufs[resource.index] = slice;
-            }
-        }
         for (const [id, sampler] of data.samplers) {
             const resource = schema.resourceByID.get(id);
             if (resource?.kind !== WebGPUBindingKind.SAMPLER && resource?.kind !== WebGPUBindingKind.SAMPLER_TEXTURE) continue;
@@ -963,11 +1036,7 @@ export class WebGPUPassBindingTable {
 
     private _resolveNamedResource (name: string, resource: ResourceBindingDesc, plane = 0): void {
         const { index, kind, descriptorID } = resource;
-        if (kind === WebGPUBindingKind.STORAGE_BUFFER) {
-            const slice = this._host.getBufferByName(name);
-            if (slice) this._resolvedBufs[index] = slice;
-            return;
-        }
+        if (kind === WebGPUBindingKind.STORAGE_BUFFER) return;
         if (kind !== WebGPUBindingKind.SAMPLER) {
             const external = kind === WebGPUBindingKind.STORAGE_TEXTURE ? null : this._host.getExternalTextureByName?.(name);
             if (external) {
@@ -1015,11 +1084,13 @@ export class WebGPUPassBindingTable {
         }
 
         let hasExternalTexture = false;
-        for (const { kind, index, defaultTexOptions, samplerOptions } of schema.resources) {
+        const setPrefix = `${schema.frequency}:`;
+        for (const { kind, index, binding, defaultTexOptions, samplerOptions, writable } of schema.resources) {
             if (kind === WebGPUBindingKind.STORAGE_BUFFER) {
                 let slice = this._resolvedBufs[index];
                 if (!slice) {
-                    const defBuf = this._host.getDefaultStorageBuffer();
+                    // 可写空槽按 (set, binding) 分配独立写入汇，避免同 BindGroup 多个可写空槽别名冲突。
+                    const defBuf = this._host.getDefaultStorageBuffer(writable, writable ? `${setPrefix}${binding}` : '');
                     slice = { buffer: defBuf, offset: 0, size: defBuf.size ?? 0 };
                     this._resolvedBufs[index] = slice;
                 }
@@ -1035,7 +1106,9 @@ export class WebGPUPassBindingTable {
                 if (external) {
                     hasExternalTexture = true;
                 } else {
-                    const view = this._resolvedTexViews[index] ?? this._host.getDefaultTextureView(defaultTexOptions);
+                    const view = this._resolvedTexViews[index] ?? this._host.getDefaultTextureView(
+                        writable ? { ...defaultTexOptions, writableSlot: `${setPrefix}${binding}` } : defaultTexOptions,
+                    );
                     this._resolvedTexViews[index] = view;
                     const uid = this._host.uidOf(view);
                     sig[n++] = uid;

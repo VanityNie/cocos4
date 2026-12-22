@@ -444,6 +444,10 @@ export class WebGPUResourceTable {
         return resource;
     }
 
+    public peekPendingMigrations (): readonly WebGPUPersistentMigration[] {
+        return this._pendingMigrations;
+    }
+
     public consumePendingMigrations (): WebGPUPersistentMigration[] {
         if (!this._pendingMigrations.length) return [];
         const migrations = this._pendingMigrations.slice();
@@ -772,6 +776,15 @@ export class WebGPUResourceTable {
         const entry = store.persistent.get(name);
         if (!entry) return;
         store.persistent.delete(name);
+        const dead = new Set<Resource>([entry.resource]);
+        for (let i = this._pendingMigrations.length - 1; i >= 0; --i) {
+            const migration = this._pendingMigrations[i];
+            if (dead.has(migration.target)) {
+                dead.add(migration.source);
+                this._pendingMigrations.splice(i, 1);
+                this.destroyMigratedResource(migration);
+            }
+        }
         store.notifyEviction(entry.resource);
         entry.resource.destroy();
         this._host.onMemoryDelta?.(store.kind, -entry.bytes);
