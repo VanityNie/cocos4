@@ -26,7 +26,7 @@ import type { DrawBatch2D } from '../../2d/renderer/draw-batch';
 import type { Attribute, DescriptorSet, InputAssembler, Rect, Shader } from '../../gfx';
 import type { Pass } from '../../render-scene/core/pass';
 import type { Model } from '../../render-scene/scene/model';
-import type { Blit, Dispatch } from '../custom/render-graph';
+import type { Blit, Dispatch, IndirectDraw } from '../custom/render-graph';
 import { SceneFlags } from '../custom/types';
 import type { UpdateFrequency } from '../custom/types';
 import { UBOLocalEnum } from '../define';
@@ -50,6 +50,7 @@ export type WebGPUPassBindingSnapshot = Readonly<WebGPUPassBindResult>;
 
 export interface WebGPUFrameDrawStats {
     drawCalls: number;
+    indirectDrawCalls: number;
     instances: number;
     triangles: number;
 }
@@ -76,6 +77,7 @@ export interface WebGPUBundleHook {
 type BindingEncoder = Pick<GPURenderPassEncoder, 'setBindGroup'>;
 type Scissor = [number, number, number, number];
 type Viewport = [...Scissor, number, number];
+type ParticleBatches = ReadonlyMap<RenderDrawQueue, ReadonlyMap<number, { ia: InputAssembler; last: number }>>;
 
 interface L1RenderPipelineEntry {
     readonly targetKey: string;
@@ -111,7 +113,7 @@ function attributesMatch (a: readonly Attribute[], b: readonly Attribute[]): boo
 }
 
 export class WebGPUDrawRecorder {
-    public readonly stats: WebGPUFrameDrawStats = { drawCalls: 0, instances: 0, triangles: 0 };
+    public readonly stats: WebGPUFrameDrawStats = { drawCalls: 0, indirectDrawCalls: 0, instances: 0, triangles: 0 };
 
     private _renderPass!: GPURenderPassEncoder;
     private _computePass!: GPUComputePassEncoder;
@@ -132,6 +134,7 @@ export class WebGPUDrawRecorder {
     private _lastLayoutInfo: WebGPUProgramLayoutInfo | null = null;
     private _pipelineL1ByPass = new WeakMap<Pass, L1RenderPipelineEntry[]>();
     private _targetKey = '';
+    private _particleBatches?: ParticleBatches;
 
     constructor (
         private readonly _bridge: WebGPUSceneBridge,
@@ -139,6 +142,39 @@ export class WebGPUDrawRecorder {
         private readonly _quads: WebGPUBuiltinQuads,
         private readonly _bundleHook?: WebGPUBundleHook,
     ) {}
+
+    public static indirectStride (ia: InputAssembler | null, offset: number, count: number, stride: number): number {
+        if ((count >>> 0) !== count || (offset >>> 0) !== offset || (stride >>> 0) !== stride || offset % 4 || stride % 4) {
+            throw new Error('Invalid WebGPU indirect draw range');
+        }
+        if (!count) return 0;
+        if (!ia) throw new Error('Missing WebGPU indirect draw input assembler');
+        const size = ia.indexBuffer ? 20 : 16;
+        if (stride && stride < size) throw new Error('Invalid WebGPU indirect draw range');
+        return stride || size;
+    }
+
+    public static indirectByteOffset (
+        slice: WebGPUBufferSlice | null, ia: InputAssembler | null, offset = 0, count = 1, stride = 0, name = 'InputAssembler',
+    ): number {
+        const step = WebGPUDrawRecorder.indirectStride(ia, offset, count, stride);
+        if (!step) return -1;
+        if (!slice) throw new Error(`Missing WebGPU indirect buffer "${name}"`);
+        const { buffer } = slice;
+        if (typeof buffer.usage === 'number' && !(buffer.usage & 0x0100)) throw new Error('Invalid WebGPU indirect buffer usage');
+        const size = ia!.indexBuffer ? 20 : 16;
+        const absOffset = slice.offset + offset;
+        const end = offset + (count - 1) * step + size;
+        if (absOffset < 0 || absOffset % 4 !== 0 || !Number.isSafeInteger(slice.offset + end)
+            || end > slice.size || (typeof buffer.size === 'number' && slice.offset + end > buffer.size)) {
+            throw new Error('Invalid WebGPU indirect draw range');
+        }
+        return absOffset;
+    }
+
+    public setParticleBatches (batches?: ParticleBatches): void {
+        this._particleBatches = batches;
+    }
 
     public static snapshotBinding (result: WebGPUPassBindResult | null): WebGPUPassBindingSnapshot | null {
         return result && { ...result };
@@ -174,7 +210,7 @@ export class WebGPUDrawRecorder {
     }
 
     public resetFrameStats (): void {
-        this.stats.drawCalls = this.stats.instances = this.stats.triangles = 0;
+        this.stats.drawCalls = this.stats.indirectDrawCalls = this.stats.instances = this.stats.triangles = 0;
     }
 
     public setViewport (x: number, y: number, width: number, height: number, minDepth = 0, maxDepth = 1): void {
@@ -221,20 +257,37 @@ export class WebGPUDrawRecorder {
             const localOffset = this._resolveLocalPoolOffset(batch.model, batch.descriptorSet);
             for (let i = 0; i < batch.shaders.length; ++i) {
                 const pass = batch.passes[i];
-                if (pass.phaseID === phaseID) {
-                    this._recordInput(pass, batch.shaders[i], batch.inputAssembler, batch.descriptorSet, bindings, undefined, undefined, localOffset);
-                }
+                if (pass.phaseID !== phaseID) continue;
+                this._recordInput(pass, batch.shaders[i], batch.inputAssembler, batch.descriptorSet, bindings, undefined, undefined, localOffset);
             }
         }
     }
 
     public recordBlit (blit: Blit, bindings: WebGPUQueueBindings, local: DescriptorSet | null = null): void {
         const pass = blit.material!.passes[blit.passID];
-        pass.update();
         const draw = this._quads.fullscreenBindings;
         const topology = this._bindRenderDraw(pass, pass.getShaderVariant(), null, this._quads.fullscreenVertexLayouts, draw, local, bindings);
         this._quads.drawBlit(this._renderPass);
         this._countDraw(topology, draw.drawInfo.indexCount, 1);
+    }
+
+    public recordIndirectDraw (draw: IndirectDraw, indirectSlice: WebGPUBufferSlice | null, bindings: WebGPUQueueBindings): void {
+        const { inputAssembler: ia, indirectOffset, drawCount, stride, indirectBufferName } = draw;
+        const step = WebGPUDrawRecorder.indirectStride(ia, indirectOffset, drawCount, stride);
+        if (!step) return;
+        let offset = WebGPUDrawRecorder.indirectByteOffset(indirectSlice, ia, indirectOffset, drawCount, stride, indirectBufferName);
+        const pass = draw.material?.passes[draw.passID];
+        if (!pass) throw new Error(`Missing WebGPU indirect draw material pass ${draw.passID}`);
+        const { buffer } = indirectSlice!;
+        const indexed = !!ia!.indexBuffer;
+        const extracted = this._bridge.extractDrawBindings(ia!);
+        this._bindRenderDraw(pass, pass.getShaderVariant(), ia, null, extracted, null, bindings);
+        for (let i = 0; i < drawCount; ++i, offset += step) {
+            if (indexed) this._renderPass.drawIndexedIndirect(buffer, offset);
+            else this._renderPass.drawIndirect(buffer, offset);
+        }
+        this.stats.drawCalls += drawCount;
+        this.stats.indirectDrawCalls += drawCount;
     }
 
     public recordModels (models: readonly Model[], bindings: WebGPUQueueBindings): void {
@@ -288,7 +341,6 @@ export class WebGPUDrawRecorder {
 
     public dispatch (item: Dispatch, bindings: WebGPUQueueBindings): void {
         const pass = item.material!.passes[item.passID];
-        pass.update();
         const shader = pass.getShaderVariant();
         const program = shader && this._bridge.extractComputeProgram(shader);
         if (!program) throw new Error(`No WebGPU compute program for ${pass.program}`);
@@ -308,18 +360,19 @@ export class WebGPUDrawRecorder {
         if (bound && bound !== model?.peekLocalBuffer) return -1;
         const pool = this._bridge.localUniformPool;
         const localOffset = pool && model ? pool.getDynamicOffset(model) : -1;
-        if (localOffset < 0) model?.flushLocalBuffer();
+        if (localOffset < 0 && !this._particleBatches) model?.flushLocalBuffer();
         return localOffset;
     }
 
     private _recordDrawQueue (queue: RenderDrawQueue, bindings: WebGPUQueueBindings, lightOffsets?: readonly number[]): void {
         const { instances } = queue;
+        const batches = lightOffsets ? undefined : this._particleBatches?.get(queue);
         for (let i = 0; i < instances.length; ++i) {
             const { subModel, passIndex } = instances[i];
             const model = subModel!;
             const localOffset = this._resolveLocalPoolOffset(model.owner, model.descriptorSet);
             const pass = model.passes[passIndex];
-            const batch = lightOffsets ? null : batchParticleDraws(pass.device, instances, i, instances.length);
+            const batch = lightOffsets || this._particleBatches ? batches?.get(i) : batchParticleDraws(pass.device, instances, i, instances.length);
             if (batch) i = batch.last;
             this._recordInput(pass, model.shaders[passIndex], batch?.ia ?? model.inputAssembler, model.descriptorSet, bindings, lightOffsets, undefined, localOffset);
         }
@@ -332,21 +385,36 @@ export class WebGPUDrawRecorder {
             for (const instance of buffer.instances) {
                 if (!instance.count) continue;
                 const localOffset = hasLocal ? this._resolveLocalPoolOffset(instance.owner, instance.descriptorSet) : -1;
-                this._recordInput(buffer.pass, instance.shader, instance.ia, instance.descriptorSet, bindings,
-                    lightOffsets ?? buffer.dynamicOffsets, undefined, localOffset);
+                const offsets = lightOffsets ?? buffer.dynamicOffsets;
+                this._recordInput(buffer.pass, instance.shader, instance.ia, instance.descriptorSet, bindings, offsets, undefined, localOffset);
             }
         }
     }
 
     private _recordInput (
-        pass: Pass, shader: Shader | null, ia: InputAssembler, local: DescriptorSet | null,
-        bindings: WebGPUQueueBindings, localOffsets?: readonly number[], vertexCount = ia.vertexCount, localPoolOffset = -1,
+        pass: Pass,
+        shader: Shader | null,
+        ia: InputAssembler,
+        local: DescriptorSet | null,
+        bindings: WebGPUQueueBindings,
+        localOffsets?: readonly number[],
+        vertexCount = ia.vertexCount,
+        localPoolOffset = -1,
     ): void {
         const draw = this._bridge.extractDrawBindings(ia);
-        if (draw.indirectBuffer) throw new Error('WebGPU draw recorder requires direct draw arguments');
-        const { drawInfo: info, indexBuffer } = draw;
-        const indexed = !!indexBuffer && info.indexCount > 0;
+        const { drawInfo: info, indexBuffer, indirectBuffer } = draw;
+        if (ia.indirectBuffer && !indirectBuffer) throw new Error('WebGPU indirect buffer is unavailable');
         const topology = this._bindRenderDraw(pass, shader, ia, null, draw, local, bindings, localOffsets, localPoolOffset);
+        if (indirectBuffer) {
+            const offset = WebGPUDrawRecorder.indirectByteOffset(indirectBuffer, ia);
+            if (ia.indexBuffer) this._renderPass.drawIndexedIndirect(indirectBuffer.buffer, offset);
+            else this._renderPass.drawIndirect(indirectBuffer.buffer, offset);
+            // 实例数量由 GPU 生成，CPU 只记录绘制次数。
+            ++this.stats.drawCalls;
+            ++this.stats.indirectDrawCalls;
+            return;
+        }
+        const indexed = !!indexBuffer && info.indexCount > 0;
         if (indexed) {
             this._renderPass.drawIndexed(info.indexCount, info.instanceCount, info.firstIndex, info.vertexOffset, info.firstInstance);
         } else {
@@ -356,8 +424,14 @@ export class WebGPUDrawRecorder {
     }
 
     private _bindRenderDraw (
-        pass: Pass, shader: Shader | null, ia: InputAssembler | null, explicitLayouts: readonly WebGPUVertexStreamLayout[] | null,
-        draw: WebGPUExtractedDrawBindings, local: DescriptorSet | null, bindings: WebGPUQueueBindings, localOffsets?: readonly number[],
+        pass: Pass,
+        shader: Shader | null,
+        ia: InputAssembler | null,
+        explicitLayouts: readonly WebGPUVertexStreamLayout[] | null,
+        draw: WebGPUExtractedDrawBindings,
+        local: DescriptorSet | null,
+        bindings: WebGPUQueueBindings,
+        localOffsets?: readonly number[],
         localPoolOffset = -1,
     ): GPUPrimitiveTopology {
         const layoutInfo = this._getLayoutInfo(pass, bindings);
@@ -377,8 +451,13 @@ export class WebGPUDrawRecorder {
     }
 
     private _resolveRenderPipeline (
-        encoder: GPURenderPassEncoder, pass: Pass, shader: Shader | null, ia: InputAssembler | null,
-        explicitLayouts: readonly WebGPUVertexStreamLayout[] | null, pipelineLayout: GPUPipelineLayout, indexFormat: GPUIndexFormat | undefined,
+        encoder: GPURenderPassEncoder,
+        pass: Pass,
+        shader: Shader | null,
+        ia: InputAssembler | null,
+        explicitLayouts: readonly WebGPUVertexStreamLayout[] | null,
+        pipelineLayout: GPUPipelineLayout,
+        indexFormat: GPUIndexFormat | undefined,
     ): WebGPURenderPipelineEntry {
         const targetKey = this._targetKey;
         const passHash = pass.hash;
@@ -411,8 +490,19 @@ export class WebGPUDrawRecorder {
         if (blendColor) encoder.setBlendConstant(blendColor);
         if (canUseL1 && shader && ia) {
             const record: L1RenderPipelineEntry = {
-                targetKey, passHash, shader, pipelineLayout, indexFormat, depthBiasEnabled, depthBias, depthBiasSlop, depthBiasClamp,
-                attrHash: ia.attributesHash, attrs: ia.attributes, strides: ia.vertexBuffers.map((buffer) => buffer.stride), entry,
+                targetKey,
+                passHash,
+                shader,
+                pipelineLayout,
+                indexFormat,
+                depthBiasEnabled,
+                depthBias,
+                depthBiasSlop,
+                depthBiasClamp,
+                attrHash: ia.attributesHash,
+                attrs: ia.attributes,
+                strides: ia.vertexBuffers.map((buffer) => buffer.stride),
+                entry,
                 needsBlendColor: blendColor !== null,
             };
             if (!bucket) this._pipelineL1ByPass.set(pass, [record]);
@@ -427,7 +517,10 @@ export class WebGPUDrawRecorder {
             return this._lastLayoutInfo;
         }
         const info = this._bridge.getProgramLayoutInfo(
-            pass.phaseID, pass.program, bindings.storageFormatOverrides, bindings.samplingOverrides,
+            pass.phaseID,
+            pass.program,
+            bindings.storageFormatOverrides,
+            bindings.samplingOverrides,
         );
         this._lastPhaseID = pass.phaseID;
         this._lastProgram = pass.program;
@@ -437,8 +530,13 @@ export class WebGPUDrawRecorder {
     }
 
     private _bindDrawGroups (
-        encoder: BindingEncoder, pass: Pass, local: DescriptorSet | null, bindings: WebGPUQueueBindings,
-        layoutInfo: WebGPUProgramLayoutInfo, localOffsets?: readonly number[], localPoolOffset = -1,
+        encoder: BindingEncoder,
+        pass: Pass,
+        local: DescriptorSet | null,
+        bindings: WebGPUQueueBindings,
+        layoutInfo: WebGPUProgramLayoutInfo,
+        localOffsets?: readonly number[],
+        localPoolOffset = -1,
     ): void {
         const { passBinding, phaseBinding } = bindings;
         this._bindPassGroup(encoder, 0, passBinding);
@@ -456,8 +554,12 @@ export class WebGPUDrawRecorder {
     }
 
     private _bindProgramGroup (
-        encoder: BindingEncoder, index: number, setInfo: WebGPUCompiledSetInfo, descriptorSet: DescriptorSet | null,
-        offsets?: readonly number[], localPoolOffset = -1,
+        encoder: BindingEncoder,
+        index: number,
+        setInfo: WebGPUCompiledSetInfo,
+        descriptorSet: DescriptorSet | null,
+        offsets?: readonly number[],
+        localPoolOffset = -1,
     ): void {
         const localIdx = setInfo.localDynamicSlotIndex;
         const useLocalPool = localPoolOffset >= 0 && localIdx >= 0;

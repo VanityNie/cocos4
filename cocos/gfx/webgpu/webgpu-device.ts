@@ -486,24 +486,31 @@ export class WebGPUDevice extends Device {
         return this._adapter!.features.has('float32-filterable');
     }
 
+    private static requiredFeatures (features: GPUSupportedFeatures): GPUFeatureName[] {
+        const submitFeatures: GPUFeatureName[] = [];
+        if (features.has('float32-filterable')) {
+            submitFeatures.push('float32-filterable');
+        } else {
+            warn('Filterable 32-bit float textures support is not available');
+        }
+        if (features.has('indirect-first-instance')) {
+            submitFeatures.push('indirect-first-instance');
+        }
+        return submitFeatures;
+    }
+
     private async initDevice (info: Readonly<DeviceInfo>): Promise<boolean> {
         const gpu = navigator.gpu;
         this._adapter = await gpu?.requestAdapter();
         const maxVertAttrs = this._adapter!.limits.maxVertexAttributes;
         const maxSampledTexPerShaderStage = this._adapter!.limits.maxSampledTexturesPerShaderStage;
-        const submitFeatures: GPUFeatureName[] = [];
-        if (this._adapter!.features.has('float32-filterable')) {
-            submitFeatures.push('float32-filterable');
-        } else {
-            warn('Filterable 32-bit float textures support is not available');
-        }
         this._device = await this._adapter?.requestDevice({
             requiredLimits: {
                 // Must be changed, default support for 16 is not enough
                 maxVertexAttributes: maxVertAttrs,
                 maxSampledTexturesPerShaderStage: maxSampledTexPerShaderStage,
             },
-            requiredFeatures: submitFeatures,
+            requiredFeatures: WebGPUDevice.requiredFeatures(this._adapter!.features),
         });
         await loadWebGPUWasmModule();
         this._glslang = webGPU.glslang;
