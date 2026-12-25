@@ -453,7 +453,7 @@ describe.each([false, true])('legacy final stage (deferred=%s)', (deferred) => {
         expect(copy.fb).toBe(camera.window.framebuffer);
         expect(copy.area).toMatchObject({ width: 1280, height: 960 });
         expect(copy.pass.depthStencilAttachment).toMatchObject({
-            depthLoadOp: LoadOp.CLEAR, stencilLoadOp: LoadOp.CLEAR, depthStoreOp: StoreOp.DISCARD, stencilStoreOp: StoreOp.DISCARD,
+            depthLoadOp: LoadOp.CLEAR, stencilLoadOp: LoadOp.CLEAR, depthStoreOp: StoreOp.STORE, stencilStoreOp: StoreOp.STORE,
         });
         expect(hud.fb).toBe(copy.fb);
         expect(hud.area).toEqual(copy.area);

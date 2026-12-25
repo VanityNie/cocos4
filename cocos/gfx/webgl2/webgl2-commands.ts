@@ -25,7 +25,7 @@
 import { systemInfo } from 'pal/system-info';
 import {
     BufferUsageBit, ColorMask, CullMode, DynamicStateFlagBit, Filter, Format, TextureType, Type, FormatInfo,
-    FormatInfos, FormatSize, LoadOp, MemoryUsageBit, SampleCount, TextureFlagBit,
+    FormatInfos, FormatSize, LoadOp, StoreOp, MemoryUsageBit, SampleCount, TextureFlagBit,
     Color, Rect, BufferTextureCopy, BufferSource, DrawInfo, IndirectBuffer, UniformBlock, DynamicStates,
     alignTo, Extent, formatAlignment, getTypedArrayConstructor, Offset, TextureBlit,
 } from '../base/define';
@@ -1600,6 +1600,59 @@ export function WebGL2CmdFuncBeginRenderPass (
     } // if (gpuFramebuffer)
 }
 
+export function WebGL2CmdFuncEndRenderPass (
+    device: WebGL2Device,
+    gpuRenderPass: IWebGL2GPURenderPass | null,
+    gpuFramebuffer: IWebGL2GPUFramebuffer | null,
+): void {
+    // Never invalidate the default backbuffer (null FBO) or missing state.
+    if (!gpuFramebuffer || !gpuFramebuffer.glFramebuffer || !gpuRenderPass) {
+        return;
+    }
+
+    const { gl } = device;
+    if (typeof gl.invalidateFramebuffer !== 'function') {
+        return;
+    }
+
+    const attachments = gfxStateCache.invalidateAttachments;
+    attachments.length = 0;
+
+    const colorAttachments = gpuRenderPass.colorAttachments;
+    if (colorAttachments) {
+        const viewCount = gpuFramebuffer.gpuColorViews ? gpuFramebuffer.gpuColorViews.length : colorAttachments.length;
+        const count = colorAttachments.length < viewCount ? colorAttachments.length : viewCount;
+        for (let j = 0; j < count; ++j) {
+            const colorAttachment = colorAttachments[j];
+            if (colorAttachment && colorAttachment.format !== Format.UNKNOWN && colorAttachment.storeOp === StoreOp.DISCARD) {
+                attachments.push(WebGLConstants.COLOR_ATTACHMENT0 + j);
+            }
+        }
+    }
+
+    const dsAttachment = gpuRenderPass.depthStencilAttachment;
+    if (dsAttachment && dsAttachment.format !== Format.UNKNOWN) {
+        if (dsAttachment.depthStoreOp === StoreOp.DISCARD) {
+            attachments.push(WebGLConstants.DEPTH_ATTACHMENT);
+        }
+        if (FormatInfos[dsAttachment.format].hasStencil && dsAttachment.stencilStoreOp === StoreOp.DISCARD) {
+            attachments.push(WebGLConstants.STENCIL_ATTACHMENT);
+        }
+    }
+
+    if (!attachments.length) {
+        return;
+    }
+
+    const cache = device.getStateCache();
+    if (cache.glFramebuffer !== gpuFramebuffer.glFramebuffer) {
+        gl.bindFramebuffer(WebGLConstants.FRAMEBUFFER, gpuFramebuffer.glFramebuffer);
+        cache.glFramebuffer = gpuFramebuffer.glFramebuffer;
+    }
+
+    gl.invalidateFramebuffer(WebGLConstants.FRAMEBUFFER, attachments);
+}
+
 export function WebGL2CmdFuncBindStates (
     device: WebGL2Device,
     gpuPipelineState: IWebGL2GPUPipelineState | null,
@@ -2338,6 +2391,9 @@ export function WebGL2CmdFuncCopyTexImagesToTexture (
 }
 
 let stagingBuffer = new Uint8Array(1);
+const _copyExtent = new Extent();
+const _copyOffset = new Offset();
+const _copyStride = new Extent();
 function pixelBufferPick (
     buffer: ArrayBufferView,
     format: Format,
@@ -2398,9 +2454,18 @@ export function WebGL2CmdFuncCopyBuffersToTexture (
 
     const blockSize = formatAlignment(gpuTexture.format);
 
-    const extent: Extent = new Extent();
-    const offset: Offset = new Offset();
-    const stride: Extent = new Extent();
+    const extent: Extent = _copyExtent;
+    const offset: Offset = _copyOffset;
+    const stride: Extent = _copyStride;
+    extent.width = 0;
+    extent.height = 0;
+    extent.depth = 1;
+    offset.x = 0;
+    offset.y = 0;
+    offset.z = 0;
+    stride.width = 0;
+    stride.height = 0;
+    stride.depth = 1;
 
     switch (gpuTexture.glTarget) {
     case WebGLConstants.TEXTURE_2D: {
@@ -2426,49 +2491,111 @@ export function WebGL2CmdFuncCopyBuffersToTexture (
             const destWidth  = (regionTexExtentWidth + offset.x === (gpuTexture.width >> mipLevel)) ? regionTexExtentWidth : extent.width;
             const destHeight = (regionTexExtentHeight + offset.y === (gpuTexture.height >> mipLevel)) ? regionTexExtentHeight : extent.height;
 
-            let pixels: ArrayBufferView;
             const buffer = buffers[n++];
-            if (stride.width === extent.width && stride.height === extent.height) {
-                const length = FormatSize(gpuTexture.format, destWidth, destHeight, 1) / ArrayBufferCtor.BYTES_PER_ELEMENT;
-                assertID(Number.isInteger(length), 9101);
-                pixels = new ArrayBufferCtor(buffer.buffer, buffer.byteOffset + region.buffOffset, length);
-            } else {
-                pixels = pixelBufferPick(buffer, gpuTexture.format, region.buffOffset, stride, extent);
+            if (destWidth === 0 || destHeight === 0) {
+                continue;
             }
 
             if (!isCompressed) {
-                gl.texSubImage2D(
-                    WebGLConstants.TEXTURE_2D,
-                    mipLevel,
-                    offset.x,
-                    offset.y,
-                    destWidth,
-                    destHeight,
-                    gpuTexture.glFormat,
-                    gpuTexture.glType,
-                    pixels,
-                );
-            } else if (gpuTexture.glInternalFmt !== WebGL2EXT.COMPRESSED_RGB_ETC1_WEBGL as number) {
-                gl.compressedTexSubImage2D(
-                    WebGLConstants.TEXTURE_2D,
-                    mipLevel,
-                    offset.x,
-                    offset.y,
-                    destWidth,
-                    destHeight,
-                    gpuTexture.glFormat,
-                    pixels,
-                );
-            } else { // WEBGL_compressed_texture_etc1
-                gl.compressedTexImage2D(
-                    WebGLConstants.TEXTURE_2D,
-                    mipLevel,
-                    gpuTexture.glInternalFmt,
-                    destWidth,
-                    destHeight,
-                    0,
-                    pixels,
-                );
+                const bytesPerElement = ArrayBufferCtor.BYTES_PER_ELEMENT;
+                const totalByteOffset = buffer.byteOffset + region.buffOffset;
+                const isAligned = totalByteOffset % bytesPerElement === 0;
+                const needsRowStride = stride.width > extent.width;
+                const mustUseStaging = stride.width < extent.width || !isAligned;
+
+                if (mustUseStaging) {
+                    const pixels = pixelBufferPick(buffer, gpuTexture.format, region.buffOffset, stride, extent);
+                    gl.texSubImage2D(
+                        WebGLConstants.TEXTURE_2D,
+                        mipLevel,
+                        offset.x,
+                        offset.y,
+                        destWidth,
+                        destHeight,
+                        gpuTexture.glFormat,
+                        gpuTexture.glType,
+                        pixels,
+                    );
+                } else {
+                    const canDirectOffset = buffer instanceof ArrayBufferCtor
+                        && (region.buffOffset % bytesPerElement === 0);
+
+                    if (needsRowStride) {
+                        gl.pixelStorei(WebGLConstants.UNPACK_ROW_LENGTH, stride.width);
+                    }
+                    try {
+                        if (canDirectOffset) {
+                            const srcOffset = region.buffOffset / bytesPerElement;
+                            gl.texSubImage2D(
+                                WebGLConstants.TEXTURE_2D,
+                                mipLevel,
+                                offset.x,
+                                offset.y,
+                                destWidth,
+                                destHeight,
+                                gpuTexture.glFormat,
+                                gpuTexture.glType,
+                                buffer,
+                                srcOffset,
+                            );
+                        } else {
+                            const byteLen = needsRowStride
+                                ? FormatSize(gpuTexture.format, stride.width, destHeight - 1, 1)
+                                    + FormatSize(gpuTexture.format, destWidth, 1, 1)
+                                : FormatSize(gpuTexture.format, destWidth, destHeight, 1);
+                            const length = byteLen / bytesPerElement;
+                            assertID(Number.isInteger(length), 9101);
+                            const pixels = new ArrayBufferCtor(buffer.buffer, totalByteOffset, length);
+                            gl.texSubImage2D(
+                                WebGLConstants.TEXTURE_2D,
+                                mipLevel,
+                                offset.x,
+                                offset.y,
+                                destWidth,
+                                destHeight,
+                                gpuTexture.glFormat,
+                                gpuTexture.glType,
+                                pixels,
+                            );
+                        }
+                    } finally {
+                        if (needsRowStride) {
+                            gl.pixelStorei(WebGLConstants.UNPACK_ROW_LENGTH, 0);
+                        }
+                    }
+                }
+            } else {
+                let pixels: ArrayBufferView;
+                if (stride.width === extent.width && stride.height === extent.height) {
+                    const length = FormatSize(gpuTexture.format, destWidth, destHeight, 1) / ArrayBufferCtor.BYTES_PER_ELEMENT;
+                    assertID(Number.isInteger(length), 9101);
+                    pixels = new ArrayBufferCtor(buffer.buffer, buffer.byteOffset + region.buffOffset, length);
+                } else {
+                    pixels = pixelBufferPick(buffer, gpuTexture.format, region.buffOffset, stride, extent);
+                }
+
+                if (gpuTexture.glInternalFmt !== WebGL2EXT.COMPRESSED_RGB_ETC1_WEBGL as number) {
+                    gl.compressedTexSubImage2D(
+                        WebGLConstants.TEXTURE_2D,
+                        mipLevel,
+                        offset.x,
+                        offset.y,
+                        destWidth,
+                        destHeight,
+                        gpuTexture.glFormat,
+                        pixels,
+                    );
+                } else { // WEBGL_compressed_texture_etc1
+                    gl.compressedTexImage2D(
+                        WebGLConstants.TEXTURE_2D,
+                        mipLevel,
+                        gpuTexture.glInternalFmt,
+                        destWidth,
+                        destHeight,
+                        0,
+                        pixels,
+                    );
+                }
             }
         }
         break;

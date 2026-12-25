@@ -32,23 +32,30 @@ import { WebGL2Buffer } from './webgl2-buffer';
 import { WebGL2CommandBuffer } from './webgl2-command-buffer';
 import {
     WebGL2CmdFuncBeginRenderPass, WebGL2CmdFuncBindStates, WebGL2CmdFuncBlitTexture, WebGL2CmdFuncCopyBuffersToTexture,
-    WebGL2CmdFuncDraw, WebGL2CmdFuncUpdateBuffer } from './webgl2-commands';
+    WebGL2CmdFuncDraw, WebGL2CmdFuncEndRenderPass, WebGL2CmdFuncUpdateBuffer } from './webgl2-commands';
 import { WebGL2Framebuffer } from './webgl2-framebuffer';
 import { WebGL2Texture } from './webgl2-texture';
 import { RenderPass } from '../base/render-pass';
 import { WebGL2RenderPass } from './webgl2-render-pass';
 import { WebGL2DeviceManager } from './webgl2-define';
 import { errorID } from '../../core/platform/debug';
-import { IWebGL2GPUFramebuffer } from './webgl2-gpu-objects';
+import { IWebGL2GPUFramebuffer, IWebGL2GPURenderPass } from './webgl2-gpu-objects';
 
-let currGPUFBO: IWebGL2GPUFramebuffer;
 const textureBlit = new TextureBlit();
 /** @mangle */
 export class WebGL2PrimaryCommandBuffer extends WebGL2CommandBuffer {
     private readonly _renderArea = new Rect();
+    private _curGPUFBO: IWebGL2GPUFramebuffer | null = null;
+    private _curGPURenderPass: IWebGL2GPURenderPass | null = null;
 
     constructor () {
         super();
+    }
+
+    public begin (renderPass?: RenderPass, subpass?: number, frameBuffer?: Framebuffer): void {
+        super.begin(renderPass, subpass, frameBuffer);
+        this._curGPUFBO = null;
+        this._curGPURenderPass = null;
     }
 
     public beginRenderPass (
@@ -60,11 +67,12 @@ export class WebGL2PrimaryCommandBuffer extends WebGL2CommandBuffer {
         clearStencil: number,
     ): void {
         this._renderArea.copy(renderArea);
-        currGPUFBO = (framebuffer as WebGL2Framebuffer).getGpuFramebuffer();
+        this._curGPUFBO = (framebuffer as WebGL2Framebuffer).getGpuFramebuffer();
+        this._curGPURenderPass = (renderPass as WebGL2RenderPass).getGpuRenderPass();
         WebGL2CmdFuncBeginRenderPass(
             WebGL2DeviceManager.instance,
-            (renderPass as WebGL2RenderPass).getGpuRenderPass(),
-            currGPUFBO,
+            this._curGPURenderPass,
+            this._curGPUFBO,
             renderArea,
             clearColors,
             clearDepth,
@@ -75,17 +83,19 @@ export class WebGL2PrimaryCommandBuffer extends WebGL2CommandBuffer {
 
     public endRenderPass (): void {
         super.endRenderPass();
-        if (currGPUFBO) {
-            const colorViews = currGPUFBO.gpuColorViews;
+        const gpuFBO = this._curGPUFBO;
+        const gpuRenderPass = this._curGPURenderPass;
+        if (gpuFBO) {
+            const colorViews = gpuFBO.gpuColorViews;
             for (const colorView of colorViews) {
                 if (colorView.gpuTexture.resolveTex) {
                     // blitFramebuffer respects the scissor. Resolve the pass area, even if
                     // the last draw used a smaller viewport (e.g. a split-screen camera).
                     this.setScissor(this._renderArea);
-                    textureBlit.srcExtent.width = currGPUFBO.width;
-                    textureBlit.srcExtent.height = currGPUFBO.height;
-                    textureBlit.dstExtent.width = currGPUFBO.width;
-                    textureBlit.dstExtent.height = currGPUFBO.height;
+                    textureBlit.srcExtent.width = gpuFBO.width;
+                    textureBlit.srcExtent.height = gpuFBO.height;
+                    textureBlit.dstExtent.width = gpuFBO.width;
+                    textureBlit.dstExtent.height = gpuFBO.height;
                     WebGL2CmdFuncBlitTexture(
                         WebGL2DeviceManager.instance,
                         colorView.gpuTexture,
@@ -95,7 +105,11 @@ export class WebGL2PrimaryCommandBuffer extends WebGL2CommandBuffer {
                     );
                 }
             }
+            // Invalidate discarded attachments strictly AFTER MSAA resolve.
+            WebGL2CmdFuncEndRenderPass(WebGL2DeviceManager.instance, gpuRenderPass, gpuFBO);
         }
+        this._curGPUFBO = null;
+        this._curGPURenderPass = null;
     }
 
     public draw (infoOrAssembler: Readonly<DrawInfo> | Readonly<InputAssembler>): void {

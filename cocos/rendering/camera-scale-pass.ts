@@ -24,7 +24,7 @@
 
 import { Material } from '../asset/assets/material';
 import { ClearFlagBit, Color, Format, FormatFeatureBit, Framebuffer, FramebufferInfo, PipelineState, Rect, RenderPass,
-    Texture, TextureInfo, TextureType, TextureUsageBit } from '../gfx';
+    StoreOp, Texture, TextureInfo, TextureType, TextureUsageBit } from '../gfx';
 import type { Camera } from '../render-scene/scene/camera';
 import { SetIndex } from './define';
 import { getCameraViewport } from './pipeline-funcs';
@@ -79,7 +79,7 @@ export class CameraScalePass {
         if (!formatChanged && current?.width === width && current.height === height) return true;
         this._destroyFramebuffer();
         if (formatChanged) {
-            const renderPass = pipeline.createRenderPass(ClearFlagBit.ALL, format, Format.DEPTH_STENCIL);
+            const renderPass = pipeline.createRenderPass(ClearFlagBit.ALL, format, Format.DEPTH_STENCIL, StoreOp.DISCARD);
             if (!renderPass) return false;
             this.renderPass?.destroy();
             this.renderPass = renderPass;

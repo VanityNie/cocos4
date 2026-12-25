@@ -300,14 +300,19 @@ export abstract class RenderPipeline extends Asset implements IPipelineEvent, Pi
         return true;
     }
 
-    public createRenderPass (clearFlags: ClearFlags, colorFmt: Format, depthFmt: Format): RenderPass {
+    public createRenderPass (
+        clearFlags: ClearFlags,
+        colorFmt: Format,
+        depthFmt: Format,
+        depthStencilStoreOp: StoreOp = StoreOp.STORE,
+    ): RenderPass {
         const device = this._device;
         const colorAttachment = new ColorAttachment();
         const depthStencilAttachment = new DepthStencilAttachment();
         colorAttachment.format = colorFmt;
         depthStencilAttachment.format = depthFmt;
-        depthStencilAttachment.stencilStoreOp = StoreOp.DISCARD;
-        depthStencilAttachment.depthStoreOp = StoreOp.DISCARD;
+        depthStencilAttachment.stencilStoreOp = depthStencilStoreOp;
+        depthStencilAttachment.depthStoreOp = depthStencilStoreOp;
 
         if (!(clearFlags & ClearFlagBit.COLOR)) {
             if (clearFlags & SkyBoxFlagValue.VALUE) {
