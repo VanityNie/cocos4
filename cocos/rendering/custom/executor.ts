@@ -164,8 +164,10 @@ class ResourceVisitor implements ResourceGraphVisitor {
     createDeviceTex (value: PersistentTexture | Framebuffer | ManagedResource | RenderSwapchain): void {
         let dTex = context.deviceTextures.get(this.name);
         if (!dTex || !this.checkTexture(this.name)) {
-            if (dTex?.texture) {
-                dTex.texture.destroy();
+            if (dTex) {
+                if (!context.transientPool.release(dTex)) {
+                    dTex.texture?.destroy();
+                }
             }
             dTex = new DeviceTexture(this.name, value);
             context.deviceTextures.set(this.name, dTex);
@@ -231,12 +233,192 @@ class DeviceResource {
     }
     get name (): string { return this._name; }
 }
+export const DEFAULT_TRANSIENT_PROTECT_FRAMES = 4;
+
+function getTextureTypeFromDesc (desc: ResourceDesc): TextureType {
+    switch (desc.dimension) {
+    case ResourceDimension.TEXTURE1D:
+        return TextureType.TEX1D;
+    case ResourceDimension.TEXTURE3D:
+        return TextureType.TEX3D;
+    default:
+        return TextureType.TEX2D;
+    }
+}
+
+function getTextureUsageFromFlags (flags: ResourceFlags): TextureUsageBit {
+    let usage = TextureUsageBit.NONE;
+    if (flags & ResourceFlags.COLOR_ATTACHMENT) usage |= TextureUsageBit.COLOR_ATTACHMENT;
+    if (flags & ResourceFlags.DEPTH_STENCIL_ATTACHMENT) usage |= TextureUsageBit.DEPTH_STENCIL_ATTACHMENT;
+    if (flags & ResourceFlags.INPUT_ATTACHMENT) usage |= TextureUsageBit.INPUT_ATTACHMENT;
+    if (flags & ResourceFlags.SAMPLED) usage |= TextureUsageBit.SAMPLED;
+    if (flags & ResourceFlags.STORAGE) usage |= TextureUsageBit.STORAGE;
+    if (flags & ResourceFlags.TRANSFER_SRC) usage |= TextureUsageBit.TRANSFER_SRC;
+    if (flags & ResourceFlags.TRANSFER_DST) usage |= TextureUsageBit.TRANSFER_DST;
+    return usage;
+}
+
+function makeTransientTexturePoolKey (
+    type: TextureType,
+    format: Format,
+    width: number,
+    height: number,
+    usage: TextureUsageBit,
+    samples: number,
+): string {
+    return `${type}:${format}:${width}:${height}:${usage}:${samples}`;
+}
+
+export interface PooledTextureEntry {
+    key: string;
+    texture: Texture;
+    framebuffer: Framebuffer | null;
+    lastUsedFrame: number;
+    lastName: string;
+}
+
+export class TransientTexturePool {
+    private _buckets: Map<string, PooledTextureEntry[]> = new Map();
+    private _frameIndex = 0;
+    private _size = 0;
+    readonly protectFrames: number;
+
+    constructor (protectFrames: number = DEFAULT_TRANSIENT_PROTECT_FRAMES) {
+        this.protectFrames = protectFrames;
+    }
+
+    get size (): number {
+        return this._size;
+    }
+
+    get frameIndex (): number {
+        return this._frameIndex;
+    }
+
+    acquire (
+        type: TextureType,
+        format: Format,
+        width: number,
+        height: number,
+        usage: TextureUsageBit,
+        samples: number,
+        preferredName = '',
+    ): PooledTextureEntry | null {
+        const key = makeTransientTexturePoolKey(type, format, width, height, usage, samples);
+        const bucket = this._buckets.get(key);
+        if (!bucket || bucket.length === 0) {
+            return null;
+        }
+        let matchIdx = bucket.length - 1;
+        if (preferredName) {
+            for (let i = bucket.length - 1; i >= 0; --i) {
+                if (bucket[i].lastName === preferredName) {
+                    matchIdx = i;
+                    break;
+                }
+            }
+        }
+        const entry = bucket[matchIdx];
+        const lastIdx = bucket.length - 1;
+        if (matchIdx !== lastIdx) {
+            bucket[matchIdx] = bucket[lastIdx];
+        }
+        bucket.pop();
+        if (bucket.length === 0) {
+            this._buckets.delete(key);
+        }
+        this._size--;
+        return entry;
+    }
+
+    release (dTex: DeviceTexture): boolean {
+        if (!dTex.isPoolable) {
+            return false;
+        }
+        const tex = dTex.texture;
+        const desc = dTex.description;
+        if (!tex || !desc || tex.width <= 0 || tex.height <= 0) {
+            return false;
+        }
+        const type = getTextureTypeFromDesc(desc);
+        if (type !== TextureType.TEX2D) {
+            return false;
+        }
+        const usage = getTextureUsageFromFlags(desc.flags);
+        const key = makeTransientTexturePoolKey(
+            type,
+            desc.format,
+            tex.width,
+            tex.height,
+            usage,
+            desc.sampleCount,
+        );
+        const detached = dTex.detachForPool();
+        if (!detached.texture) {
+            return false;
+        }
+        let bucket = this._buckets.get(key);
+        if (!bucket) {
+            bucket = [];
+            this._buckets.set(key, bucket);
+        }
+        bucket.push({
+            key,
+            texture: detached.texture,
+            framebuffer: detached.framebuffer,
+            lastUsedFrame: this._frameIndex,
+            lastName: dTex.name,
+        });
+        this._size++;
+        return true;
+    }
+
+    endFrame (): number {
+        let evicted = 0;
+        const currentFrame = this._frameIndex;
+        for (const [key, bucket] of this._buckets) {
+            let writeIdx = 0;
+            for (let i = 0; i < bucket.length; ++i) {
+                const entry = bucket[i];
+                const age = currentFrame - entry.lastUsedFrame;
+                if (age > this.protectFrames) {
+                    entry.framebuffer?.destroy();
+                    entry.texture.destroy();
+                    this._size--;
+                    evicted++;
+                } else {
+                    bucket[writeIdx++] = entry;
+                }
+            }
+            bucket.length = writeIdx;
+            if (writeIdx === 0) {
+                this._buckets.delete(key);
+            }
+        }
+        this._frameIndex++;
+        return evicted;
+    }
+
+    clear (): void {
+        for (const bucket of this._buckets.values()) {
+            for (let i = 0; i < bucket.length; ++i) {
+                const entry = bucket[i];
+                entry.framebuffer?.destroy();
+                entry.texture.destroy();
+            }
+        }
+        this._buckets.clear();
+        this._size = 0;
+    }
+}
+
 class DeviceTexture extends DeviceResource {
     protected _texture: Texture | null = null;
     protected _renderSwapchain: RenderSwapchain | null = null;
     protected _framebuffer: Framebuffer | null = null;
     protected _desc: ResourceDesc | null = null;
     protected _trait: ResourceTraits | null = null;
+    protected _isManagedOwned = false;
 
     get texture (): Texture | null { return this._texture; }
     set framebuffer (val: Framebuffer | null) { this._framebuffer = val; }
@@ -247,6 +429,14 @@ class DeviceTexture extends DeviceResource {
     get description (): ResourceDesc | null { return this._desc; }
     get trait (): ResourceTraits | null { return this._trait; }
     get swapchain (): Swapchain | null { return this._renderSwapchain && this._renderSwapchain.swapchain; }
+    get isPoolable (): boolean {
+        return this._isManagedOwned
+            && this._texture !== null
+            && this._renderSwapchain === null
+            && this._trait?.residency === ResourceResidency.MANAGED
+            && this._desc !== null
+            && getTextureTypeFromDesc(this._desc) === TextureType.TEX2D;
+    }
 
     constructor (name: string, tex: PersistentTexture | Framebuffer | RenderSwapchain | ManagedResource) {
         super(name);
@@ -267,26 +457,29 @@ class DeviceTexture extends DeviceResource {
     }
 
     private createTextureFromDesc (desc: ResourceDesc): void {
-        let type = TextureType.TEX2D;
-        switch (desc.dimension) {
-        case ResourceDimension.TEXTURE1D:
-            type = TextureType.TEX1D;
-            break;
-        case ResourceDimension.TEXTURE3D:
-            type = TextureType.TEX3D;
-            break;
-        default:
+        const type = getTextureTypeFromDesc(desc);
+        const usageFlags = getTextureUsageFromFlags(desc.flags);
+        const isPoolable = this._trait?.residency === ResourceResidency.MANAGED
+            && type === TextureType.TEX2D
+            && desc.width > 0
+            && desc.height > 0;
+        if (isPoolable) {
+            const pooled = context.transientPool.acquire(
+                type,
+                desc.format,
+                desc.width,
+                desc.height,
+                usageFlags,
+                desc.sampleCount,
+                this._name,
+            );
+            if (pooled) {
+                this._texture = pooled.texture;
+                this._framebuffer = pooled.framebuffer;
+                this._isManagedOwned = true;
+                return;
+            }
         }
-
-        const usageFlags = [
-            [ResourceFlags.COLOR_ATTACHMENT, TextureUsageBit.COLOR_ATTACHMENT],
-            [ResourceFlags.DEPTH_STENCIL_ATTACHMENT, TextureUsageBit.DEPTH_STENCIL_ATTACHMENT],
-            [ResourceFlags.INPUT_ATTACHMENT, TextureUsageBit.INPUT_ATTACHMENT],
-            [ResourceFlags.SAMPLED, TextureUsageBit.SAMPLED],
-            [ResourceFlags.STORAGE, TextureUsageBit.STORAGE],
-            [ResourceFlags.TRANSFER_SRC, TextureUsageBit.TRANSFER_SRC],
-            [ResourceFlags.TRANSFER_DST, TextureUsageBit.TRANSFER_DST],
-        ].reduce((acc, [flag, bit]) => (desc.flags & flag ? acc | bit : acc), TextureUsageBit.NONE);
         const texInfo = new TextureInfo(
             type,
             usageFlags,
@@ -296,6 +489,7 @@ class DeviceTexture extends DeviceResource {
         );
         texInfo.samples = desc.sampleCount;
         this._texture = context.device.createTexture(texInfo);
+        this._isManagedOwned = isPoolable;
     }
 
     public getGPUTexture (): Texture {
@@ -308,12 +502,22 @@ class DeviceTexture extends DeviceResource {
         return gpuTex;
     }
 
+    detachForPool (): { texture: Texture | null; framebuffer: Framebuffer | null } {
+        const texture = this._texture;
+        const framebuffer = this._framebuffer;
+        this._texture = null;
+        this._framebuffer = null;
+        this._isManagedOwned = false;
+        return { texture, framebuffer };
+    }
+
     release (): void {
         this._framebuffer?.destroy();
         this._renderSwapchain = null;
         this._framebuffer = null;
         this.texture?.destroy();
         this._texture = null;
+        this._isManagedOwned = false;
     }
 }
 
@@ -1049,7 +1253,8 @@ class DeviceRenderPass implements RecordingInterface {
         // The texture inside the fbo was destroyed？
         const isInsideTexDestroy = currFramebuffer?.colorTextures.some((colTex) => !colTex || colTex.getTextureHandle() === 0)
                                || (currFBDepthTex && currFBDepthTex.getTextureHandle() === 0);
-        const needRebuild = width !== currentWidth || height !== currentHeight || (currFramebuffer?.needRebuild ?? false) || isInsideTexDestroy;
+        let needRebuild = width !== currentWidth || height !== currentHeight || (currFramebuffer?.needRebuild ?? false) || isInsideTexDestroy;
+        let colorIdx = 0;
         for (const [resName, rasterV] of pass.rasterViews) {
             let deviceTex = context.deviceTextures.get(resName)!;
             if (!deviceTex) {
@@ -1064,18 +1269,30 @@ class DeviceRenderPass implements RecordingInterface {
             const resFbo = deviceTex.framebuffer;
             if (resFbo && resFbo !== this._framebuffer) {
                 framebuffer = this._framebuffer = resFbo;
-            } else if (deviceTex.texture && needRebuild) {
+            } else if (deviceTex.texture) {
                 const gfxTex = deviceTex.texture;
-                gfxTex.resize(resDesc.width, resDesc.height);
                 if (rasterV.attachmentType === AttachmentType.RENDER_TARGET) {
+                    if (!currFramebuffer || currFramebuffer.colorTextures[colorIdx] !== gfxTex) {
+                        needRebuild = true;
+                    }
+                    colorIdx++;
                     colTextures.push(gfxTex);
                 } else if (rasterV.attachmentType === AttachmentType.DEPTH_STENCIL) {
+                    if (!currFramebuffer || currFBDepthTex !== gfxTex) {
+                        needRebuild = true;
+                    }
                     depTexture = gfxTex;
+                }
+                if (gfxTex.width !== resDesc.width || gfxTex.height !== resDesc.height) {
+                    gfxTex.resize(resDesc.width, resDesc.height);
+                    needRebuild = true;
                 }
             }
             this._applyResolve(resName, deviceTex.texture);
         }
-        this._createFramebuffer(framebuffer, colTextures, depTexture);
+        if (framebuffer || needRebuild) {
+            this._createFramebuffer(framebuffer, needRebuild ? colTextures : [], depTexture);
+        }
     }
 }
 
@@ -1622,6 +1839,7 @@ class ExecutorContext {
     resize (width: number, height: number): void {
         this.width = width;
         this.height = height;
+        this.transientPool.clear();
         if (this._blit) this._blit.resize(width, height);
     }
     readonly device: Device;
@@ -1632,6 +1850,7 @@ class ExecutorContext {
     readonly devicePasses: Map<number, DeviceRenderPass> = new Map<number, DeviceRenderPass>();
     readonly deviceTextures: Map<string, DeviceTexture> = new Map<string, DeviceTexture>();
     readonly deviceBuffers: Map<string, DeviceBuffer> = new Map<string, DeviceBuffer>();
+    readonly transientPool: TransientTexturePool = new TransientTexturePool();
     readonly layoutGraph: LayoutGraphData;
     readonly root: Root;
     readonly pools: ExecutorPools;
@@ -1672,18 +1891,26 @@ export class Executor {
     }
 
     resize (width: number, height: number): void {
+        context = this._context;
         context.resize(width, height);
     }
 
     private _removeDeviceResource (): void {
         const pipeline: any = context.pipeline;
-        const resourceUses = pipeline.resourceUses;
-        const deletes: string[] = [];
+        const resourceUses: string[] = pipeline.resourceUses;
+        const usedResources = this._usedResources;
+        usedResources.clear();
+        for (let i = 0; i < resourceUses.length; ++i) {
+            usedResources.add(resourceUses[i]);
+        }
+
+        const deletes = this._deleteTextures;
+        deletes.length = 0;
         const deviceTexs = context.deviceTextures;
-        for (const [name, dTex] of deviceTexs) {
+        for (const [name] of deviceTexs) {
             const resId = context.resourceGraph.vertex(name);
             const trait = context.resourceGraph.getTraits(resId);
-            if (!resourceUses.includes(name)) {
+            if (!usedResources.has(name)) {
                 switch (trait.residency) {
                 case ResourceResidency.MANAGED:
                     deletes.push(name);
@@ -1692,17 +1919,23 @@ export class Executor {
                 }
             }
         }
-        for (const name of deletes) {
-            deviceTexs.get(name)!.release();
+        for (let i = 0; i < deletes.length; ++i) {
+            const name = deletes[i];
+            const dTex = deviceTexs.get(name)!;
+            if (!context.transientPool.release(dTex)) {
+                dTex.release();
+            }
             deviceTexs.delete(name);
         }
+        deletes.length = 0;
 
-        const deletesBuff: string[] = [];
+        const deletesBuff = this._deleteBuffers;
+        deletesBuff.length = 0;
         const deviceBuffs = context.deviceBuffers;
-        for (const [name, dBuff] of deviceBuffs) {
+        for (const [name] of deviceBuffs) {
             const resId = context.resourceGraph.vertex(name);
             const trait = context.resourceGraph.getTraits(resId);
-            if (!resourceUses.includes(name)) {
+            if (!usedResources.has(name)) {
                 switch (trait.residency) {
                 case ResourceResidency.MANAGED:
                     deletesBuff.push(name);
@@ -1711,14 +1944,17 @@ export class Executor {
                 }
             }
         }
-        for (const name of deletesBuff) {
+        for (let i = 0; i < deletesBuff.length; ++i) {
+            const name = deletesBuff[i];
             deviceBuffs.get(name)!.release();
             deviceBuffs.delete(name);
         }
+        deletesBuff.length = 0;
         resourceUses.length = 0;
     }
 
     execute (rg: RenderGraph): void {
+        context = this._context;
         context.renderGraph = rg;
         context.reset();
         const cmdBuff = context.commandBuffer;
@@ -1734,9 +1970,11 @@ export class Executor {
         depthFirstSearch(this._visitor.graphView, this._visitor, this._visitor.colorMap);
         cmdBuff.end();
         context.device.queue.submit([cmdBuff]);
+        context.transientPool.endFrame();
     }
 
     release (): void {
+        context = this._context;
         context.devicePasses.clear();
         for (const [k, v] of context.deviceTextures) {
             v.release();
@@ -1747,9 +1985,13 @@ export class Executor {
             v.release();
         }
         context.deviceBuffers.clear();
+        context.transientPool.clear();
     }
     readonly _context: ExecutorContext;
     private _visitor: RenderVisitor | undefined;
+    private _usedResources: Set<string> = new Set();
+    private _deleteTextures: string[] = [];
+    private _deleteBuffers: string[] = [];
 }
 
 class BaseRenderVisitor {
