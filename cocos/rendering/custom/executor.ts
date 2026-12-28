@@ -1645,8 +1645,6 @@ const volLightAttrCount = 5;
 class BlitInfo {
     private _pipelineIAData: PipelineInputAssemblerData;
     private _context: ExecutorContext;
-    private _width: number;
-    private _height: number;
     private _lightVolumeBuffer!: Buffer;
     private _lightBufferData!: Float32Array;
     private _deferredLitsBufView!: Buffer;
@@ -1672,8 +1670,6 @@ class BlitInfo {
     }
     constructor (context: ExecutorContext) {
         this._context = context;
-        this._width = context.width;
-        this._height = context.height;
         this._pipelineIAData = this._createQuadInputAssembler();
         const vb = this._genQuadVertexData(SurfaceTransform.IDENTITY, new Rect(0, 0, context.width, context.height));
         this._pipelineIAData.quadVB!.update(vb);
@@ -1687,14 +1683,12 @@ class BlitInfo {
         ));
     }
 
-    resize (width, height): void {
-        if (width !== this._width || height !== this._height) {
-            quadRect.y = quadRect.x = 0;
-            quadRect.width = width;
-            quadRect.height = height;
-            const vb = this._genQuadVertexData(SurfaceTransform.IDENTITY, quadRect);
-            this._pipelineIAData.quadVB!.update(vb);
-        }
+    resize (width: number, height: number): void {
+        quadRect.y = quadRect.x = 0;
+        quadRect.width = width;
+        quadRect.height = height;
+        const vb = this._genQuadVertexData(SurfaceTransform.IDENTITY, quadRect);
+        this._pipelineIAData.quadVB!.update(vb);
     }
 
     private _createLightVolumes (): void {
@@ -1837,6 +1831,8 @@ class ExecutorContext {
         this.passShowStatistics = false;
     }
     resize (width: number, height: number): void {
+        // WebPipeline 每帧都会传入窗口尺寸，只有尺寸变化时才需要清空闲置纹理。
+        if (this.width === width && this.height === height) return;
         this.width = width;
         this.height = height;
         this.transientPool.clear();
