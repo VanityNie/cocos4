@@ -1355,9 +1355,11 @@ export function WebGPUCmdFuncCopyTexImagesToTexture (
             },
             [regions[i].texExtent.width, regions[i].texExtent.height, regions[i].texExtent.depth],
         );
-    }
-    if (gpuTexture.flags & TextureFlagBit.GEN_MIPMAP) {
-        genMipMap(device, gpuTexture, 1, gpuTexture.mipLevel - 1, 0);
+        if ((gpuTexture.flags & TextureFlagBit.GEN_MIPMAP)
+            && gpuTexture.mipLevel > 1
+            && region.texSubres.mipLevel === 0) {
+            genMipMap(device, gpuTexture, 1, gpuTexture.mipLevel - 1, region.texSubres.baseArrayLayer);
+        }
     }
 }
 
@@ -1825,8 +1827,10 @@ export function WebGPUCmdFuncCopyBuffersToTexture (
                     }
                 }
             }
-            if (gpuTexture.flags & TextureFlagBit.GEN_MIPMAP) {
-                genMipMap(device, gpuTexture, 1, gpuTexture.mipLevel - 1, 0);
+            if ((gpuTexture.flags & TextureFlagBit.GEN_MIPMAP)
+                && gpuTexture.mipLevel > 1
+                && region.texSubres.mipLevel === 0) {
+                genMipMap(device, gpuTexture, 1, gpuTexture.mipLevel - 1, l);
             }
         }
     }
